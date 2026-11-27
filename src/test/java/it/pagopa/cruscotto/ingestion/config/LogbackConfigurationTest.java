@@ -91,6 +91,49 @@ class LogbackConfigurationTest {
             .isEqualTo(totalFileAppenders);
     }
 
+    /**
+     * In {@code local} i dettagli devono uscire a schermo, non solo su file.
+     *
+     * <p>I messaggi sono statici per scelta — i valori stanno negli attributi, mai nella frase —
+     * quindi senza {@code %X} in console resta "Claimed an FDR business day" e nient'altro: non si
+     * sa nemmeno <em>quale</em> giornata. Prima l'unica via era aprire {@code ./logs/ingestor.log},
+     * il cui percorso dipende dalla working directory del processo, che su un profilo nato per
+     * leggere a occhio e' il contrario di cio' che serve.
+     *
+     * <p>Si verifica che il blocco {@code local} dichiari un proprio {@code ConsoleAppender} con il
+     * pattern testuale: senza l'override vince {@code console-appender.xml} incluso da Spring Boot,
+     * che quel pattern non ce l'ha.
+     */
+    @Test
+    void localProfileOverridesTheConsoleWithTheTextPattern() throws IOException {
+        String config = readConfig();
+
+        StringBuilder localBlocks = new StringBuilder();
+        Matcher blocks = LOCAL_PROFILE_BLOCK.matcher(config);
+        while (blocks.find()) {
+            localBlocks.append(blocks.group(1));
+        }
+
+        assertThat(localBlocks.toString())
+            .as("senza un CONSOLE proprio, in locale si vedono i messaggi senza i loro attributi")
+            .contains("<appender name=\"CONSOLE\"")
+            .contains("${TEXT_PATTERN}");
+    }
+
+    /**
+     * Il pattern testuale deve chiudere con l'intero MDC.
+     *
+     * <p>E' {@code %X} a portare a schermo le chiavi di contesto e quelle di dettaglio con il loro
+     * prefisso tecnico. Toglierlo renderebbe i due profili testuali indistinguibili dal default di
+     * Spring Boot, cioe' inutili.
+     */
+    @Test
+    void theTextPatternCarriesTheWholeMdc() throws IOException {
+        assertThat(readConfig())
+            .as("i valori vivono nell'MDC: senza %X il profilo testuale non mostra nulla di utile")
+            .containsPattern("<property\s+name=\"TEXT_PATTERN\"[^>]*%X");
+    }
+
     private int countOccurrences(String text, String token) {
         int count = 0;
         int index = text.indexOf(token);

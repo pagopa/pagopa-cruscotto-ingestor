@@ -24,10 +24,29 @@
     <property name="TEXT_PATTERN"
               value="%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %5p ${PID:- } --- [%15.15t] %-40.40logger{39} : %m %X%n%wEx"/>
 
-    <!-- local: aggiunge rolling file su path locale Windows -->
+    <!--
+      local: pattern testuale completo in CONSOLE, piu' un rolling file.
+
+      L'OVERRIDE DELLA CONSOLE NON E' UN DUPLICATO DI devpagopa, e' la correzione di un difetto
+      d'uso. Prima questo blocco aggiungeva solo il FILE e lasciava la console al pattern di default
+      di Spring Boot, che non contiene %X: i dettagli esistevano, ma finivano esclusivamente in
+      ./logs/ingestor.log. Siccome i messaggi sono statici per scelta - i valori stanno negli
+      attributi, mai nella frase - a schermo restava "Claimed an FDR business day" e nient'altro, e
+      l'unica via per sapere QUALE giornata era aprire un file il cui percorso dipende dalla
+      working directory del processo. Su un profilo che esiste per leggere a occhio e' il contrario
+      di cio' che serve.
+
+      Il FILE resta: ha la rotazione e serve a rileggere una sessione passata.
+    -->
     <springProfile name="local">
         <springProperty name="LOG_DIR" source="logging.file.path" defaultValue="./logs"/>
         <property name="LOG_FILE" value="${LOG_DIR:-./logs}/ingestor.log"/>
+
+        <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+            <encoder>
+                <pattern>${TEXT_PATTERN}</pattern>
+            </encoder>
+        </appender>
 
         <appender name="FILE" class="ch.qos.logback.core.rolling.RollingFileAppender">
             <file>${LOG_FILE}</file>
