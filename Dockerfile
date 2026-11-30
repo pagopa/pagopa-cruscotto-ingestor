@@ -13,7 +13,7 @@
 # Prima di salire di linea bisogna quindi passare da li', non dal Dockerfile. Il tag e' fissato
 # alla minor di Maven e non al major mobile "3", cosi' un aggiornamento dell'immagine non puo'
 # cambiare JDK di nascosto.
-FROM maven:3.10.0-amazoncorretto-21-al2023@sha256:c287cc32273f94ac4ab07ba68c92809374db696633307ae06887d902f4bfb93e AS build
+FROM maven:3-amazoncorretto-27-al2023@sha256:daa00f52581c9702d7c8d09342ce1a5df6f191ef4edb762e75a0c1dfa05dcb03 AS build
 WORKDIR /app
 COPY . .
 RUN mvn clean package -DskipTests -Pdocker
