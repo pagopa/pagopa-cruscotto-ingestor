@@ -59,4 +59,26 @@
          non viene dal file, e l'unica con il fuso. -->
     <include file="2.3.0.fdr/09_fdr_business_ingested_at.xml" relativeToChangelogFile="true"/>
 
+    <!-- Autorizzazioni delle API FDR: non servono all'Ingestor, che non espone endpoint FDR, ma al
+         backend, che su quelle righe decide chi puo' chiamare cosa.
+
+         PER AMBIENTE, con lo stesso meccanismo di 1.0.0/api-layer e per la stessa ragione: i gruppi
+         AD hanno nomi diversi per ambiente e i loro CO_ID non sono portabili. Il contesto
+         sull'include fa si' che ne venga applicato uno solo, quello dell'ambiente in corso.
+
+         IL CONTESTO SI SOMMA A QUELLO DEL CHANGESET. I changeSet inclusi portano context="dml" e
+         Liquibase mette i due in AND: in databasechangelog le righe dell'api-layer della 1.0.0
+         risultano infatti applicate con "dev AND dml". Chi lancia la catena deve quindi passare
+         ENTRAMBI i contesti - il workflow di migration lo fa gia' - altrimenti questi changeSet
+         non girano e il backend si ritrova senza permessi, senza che nulla fallisca.
+
+         VANNO IN CODA ALLA 2.3.0, NON PRIMA. La linea 1.0.0 contiene una potatura che cancella da
+         AUTH_GROUP_AUTH_FUNC tutto cio' che non e' la funzione 19000 per due gruppi specifici:
+         essendo nel master precedente gira comunque prima di questi include, anche su un database
+         vuoto. Una potatura analoga aggiunta DOPO questo punto cancellerebbe invece le
+         autorizzazioni FDR in silenzio. -->
+    <include file="2.3.0.fdr/api-layer/dev/db.changelog.xml" relativeToChangelogFile="true" context="dev"/>
+    <include file="2.3.0.fdr/api-layer/uat/db.changelog.xml" relativeToChangelogFile="true" context="uat"/>
+    <include file="2.3.0.fdr/api-layer/prod/db.changelog.xml" relativeToChangelogFile="true" context="prod"/>
+
 </databaseChangeLog>

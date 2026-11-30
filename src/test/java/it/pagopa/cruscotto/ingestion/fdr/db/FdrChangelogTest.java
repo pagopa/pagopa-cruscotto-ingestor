@@ -1772,4 +1772,262 @@ class FdrChangelogTest {
         assertThat(read("2.3.0.fdr/04_fdr_business_string_lengths.xml"))
                 .doesNotContain("INGESTED_AT");
     }
+
+    // ─── Autorizzazioni backend, per ambiente ────────────────────────────────────
+
+    private static final List<String> AMBIENTI = List.of("dev", "uat", "prod");
+
+    /** Il blocco di identificativi riservato da questa release. */
+    private static final int PRIMO_ID = 20000;
+
+    private static final int ULTIMO_ID = 20011;
+
+    /** Primo identificativo lasciato alle sequenze, cioe' all'applicazione. */
+    private static final int BLOCCO_SUCCESSIVO = 21000;
+
+    private static String autorizzazioni(String ambiente) {
+        return read("2.3.0.fdr/api-layer/" + ambiente + "/01_fdr_backend_authorizations.xml");
+    }
+
+    /**
+     * Le coppie id/nome dei permessi FDR dichiarati da un file, nell'ordine in cui compaiono.
+     *
+     * <p>L'estrazione parte dall'INSERT e non dal solo SELECT: la funzione applicativa ha la stessa
+     * forma di testa — {@code SELECT 20000, 'FDR_RESOURCE', 'GTW'} — e verrebbe contata come un
+     * tredicesimo permesso.
+     */
+    private static List<String> permessiDichiarati(String corpo) {
+        List<String> nomi = new ArrayList<>();
+        Matcher m = Pattern.compile(
+                "INSERT INTO \\$\\{database\\.defaultSchemaName\\}\\.AUTH_PERMISSION[^\\n]*\\n"
+                        + "\\s*SELECT\\s+(\\d+),\\s*'(FDR_[A-Z_]+)'").matcher(corpo);
+        while (m.find()) {
+            nomi.add(m.group(1) + "=" + m.group(2));
+        }
+        return nomi;
+    }
+
+    /** Il master li include tutti e tre, ciascuno col proprio contesto. */
+    @Test
+    void ilMasterIncludeLeAutorizzazioniConIlContestoDiAmbiente() {
+        String master = read(MASTER);
+
+        for (String ambiente : AMBIENTI) {
+            assertThat(master)
+                    .as("manca l'include per %s", ambiente)
+                    .contains("2.3.0.fdr/api-layer/" + ambiente + "/db.changelog.xml")
+                    .containsPattern("api-layer/" + ambiente
+                            + "/db[.]changelog[.]xml\"[^>]*context=\"" + ambiente + "\"");
+        }
+    }
+
+    /**
+     * I gruppi si risolvono per NOME, mai per identificativo.
+     *
+     * <p>È la ragione per cui questi file sono tre e non uno. I {@code CO_ID} dei gruppi AD non
+     * sono portabili fra ambienti: su dev i tre gruppi PRN sono 1, 3 e 4, mentre 4240 e 4243 — gli
+     * id cablati nei DELETE della linea 1.0.0 — sono tutt'altri gruppi. Associare la funzione a un
+     * id cablato avrebbe due esiti, entrambi cattivi: una violazione di foreign key, che almeno si
+     * vede, oppure il permesso concesso al <em>gruppo sbagliato</em>, che in materia di
+     * autorizzazioni è il difetto peggiore perché è silenzioso.
+     */
+    @Test
+    void iGruppiSiRisolvonoPerNomeEMaiPerIdentificativo() {
+        for (String ambiente : AMBIENTI) {
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+
+            assertThat(corpo)
+                    .as("%s deve leggere i gruppi da AUTH_GROUP", ambiente)
+                    .contains("FROM ${database.defaultSchemaName}.AUTH_GROUP g");
+
+            // L'INSERT sui gruppi non deve contenere alcun confronto fra CO_AUTH_GROUP_ID e un
+            // letterale numerico: l'unico confronto ammesso e' con g.CO_ID, risolto per nome.
+            assertThat(corpo)
+                    .as("%s non deve cablare i CO_ID dei gruppi", ambiente)
+                    .doesNotContainPattern("CO_AUTH_GROUP_ID\\s*=\\s*\\d");
+        }
+    }
+
+    /**
+     * I nomi dei gruppi usati da FDR esistono davvero, cioè sono fra quelli che la linea 1.0.0
+     * semina <em>nello stesso ambiente</em>.
+     *
+     * <p>Questo è il controllo che rende superfluo un presidio a tempo di migration sul lato
+     * gruppi. Un refuso nel prefisso — {@code pagopa-p-} al posto di {@code pagopa-u-} — non
+     * farebbe fallire nulla: l'INSERT troverebbe zero righe, la migration passerebbe verde e la
+     * funzione FDR resterebbe assegnata a nessuno. Qui invece il refuso è un test rosso.
+     */
+    @Test
+    void iGruppiCitatiDaFdrSonoQuelliSeminatiDallaLineaPrecedente() {
+        for (String ambiente : AMBIENTI) {
+            String seminati = read("1.0.0/api-layer/" + ambiente
+                    + "/01_added_auth_resource_authorizations.xml");
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+
+            Set<String> citati = new LinkedHashSet<>();
+            Matcher m = Pattern.compile("'(pagopa-[a-z-]+)'").matcher(corpo);
+            while (m.find()) {
+                citati.add(m.group(1));
+            }
+
+            assertThat(citati)
+                    .as("%s deve citare i tre gruppi PRN", ambiente)
+                    .hasSize(3);
+            for (String gruppo : citati) {
+                assertThat(seminati)
+                        .as("il gruppo %s non e' seminato dalla 1.0.0 di %s", gruppo, ambiente)
+                        .contains("'" + gruppo + "'");
+            }
+        }
+    }
+
+    /** Ogni ambiente dichiara tutti e dodici i permessi, la funzione e i dodici collegamenti. */
+    @Test
+    void ogniAmbienteDichiaraLInsiemeCompletoDiPermessi() {
+        int attesi = ULTIMO_ID - PRIMO_ID + 1;
+
+        for (String ambiente : AMBIENTI) {
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+
+            assertThat(permessiDichiarati(corpo))
+                    .as("dodici permessi in %s", ambiente)
+                    .hasSize(attesi);
+            assertThat(countOf(corpo, "INSERT INTO ${database.defaultSchemaName}.AUTH_FUNCTION"))
+                    .as("una sola funzione in %s", ambiente)
+                    .isEqualTo(1);
+            assertThat(corpo).contains("'FDR_RESOURCE'");
+        }
+    }
+
+    /**
+     * I permessi e la funzione hanno gli <strong>stessi</strong> identificativi nei tre ambienti.
+     *
+     * <p>A differenza dei gruppi, questi id sono nostri. Divergessero, i tre file non sarebbero più
+     * confrontabili — ed è proprio il confronto che oggi permette di affermare che differiscono
+     * soltanto per il prefisso dei gruppi.
+     */
+    @Test
+    void gliIdentificativiDeiPermessiNonCambianoFraAmbienti() {
+        List<String> riferimento = permessiDichiarati(withoutXmlComments(autorizzazioni("dev")));
+
+        assertThat(riferimento)
+                .as("gli id devono coprire esattamente il blocco riservato")
+                .hasSize(ULTIMO_ID - PRIMO_ID + 1)
+                .first(org.assertj.core.api.InstanceOfAssertFactories.STRING)
+                .startsWith(PRIMO_ID + "=");
+
+        for (String ambiente : AMBIENTI) {
+            assertThat(permessiDichiarati(withoutXmlComments(autorizzazioni(ambiente))))
+                    .as("coppie id/nome divergenti in %s", ambiente)
+                    .containsExactlyElementsOf(riferimento);
+        }
+    }
+
+    /**
+     * I collegamenti funzione/permesso si risolvono per nome, non per identificativo cablato.
+     *
+     * <p>Qui si difende un caso concreto e verificato, non un'ipotesi. Le sequenze
+     * {@code SQCRUSC8_AUTHPERM} e {@code SQCRUSC8_AUTHFUNC} sono state lasciate dalla linea 1.0.0
+     * con {@code last_value = 20000} e {@code is_called = false}: la prossima {@code nextval()}
+     * restituisce <em>esattamente</em> il primo id che questo changeSet rivendica. Se
+     * l'applicazione creasse il suo primo permesso prima della migration, la {@code NOT EXISTS} su
+     * {@code CO_ID} salterebbe l'INSERT e un collegamento scritto come {@code SELECT 20000, 20000}
+     * legherebbe alla funzione FDR <em>un permesso di qualcun altro</em>, senza alcun errore.
+     *
+     * <p>Risolvendo per nome, l'unico esito possibile di un INSERT saltato è un collegamento
+     * mancante — che il changeSet di verifica trasforma in una migration fallita.
+     */
+    @Test
+    void iCollegamentiSiRisolvonoPerNomeENonPerIdentificativoCablato() {
+        for (String ambiente : AMBIENTI) {
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+
+            assertThat(corpo)
+                    .as("%s deve risolvere i permessi per nome", ambiente)
+                    .contains("FROM ${database.defaultSchemaName}.AUTH_FUNCTION f, "
+                            + "${database.defaultSchemaName}.AUTH_PERMISSION p");
+
+            // Nessuna coppia di letterali: e' la forma "SELECT 20000, 20003" che fa il danno.
+            assertThat(corpo)
+                    .as("%s non deve cablare le coppie funzione/permesso", ambiente)
+                    .doesNotContainPattern("SELECT\\s+2000\\d\\s*,\\s*2001?\\d\\s*\\n");
+        }
+    }
+
+    /**
+     * Le sequenze vengono spinte <strong>oltre</strong> il blocco riservato, e in modo monotono.
+     *
+     * <p>Due asserzioni distinte, perché proteggono da due errori diversi. La prima: senza lo
+     * spostamento, il primo permesso creato dall'applicazione prenderebbe 20000 e violerebbe la
+     * chiave primaria. La seconda: {@code RESTART WITH} riporterebbe <em>indietro</em> una sequenza
+     * già andata oltre, e una sequenza che torna indietro produce violazioni di chiave primaria
+     * mesi dopo, lontanissime dalla causa. {@code GREATEST} può solo spostare in avanti.
+     */
+    @Test
+    void leSequenzeVengonoSpinteOltreIlBloccoRiservatoInModoMonotono() {
+        for (String ambiente : AMBIENTI) {
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+
+            for (String sequenza : List.of("SQCRUSC8_AUTHPERM", "SQCRUSC8_AUTHFUNC")) {
+                assertThat(corpo)
+                        .as("%s deve riallineare %s", ambiente, sequenza)
+                        .contains("setval('${database.defaultSchemaName}." + sequenza
+                                + "', GREATEST(last_value, " + BLOCCO_SUCCESSIVO + "))");
+            }
+
+            assertThat(corpo)
+                    .as("%s non deve usare RESTART WITH: non e' monotono", ambiente)
+                    .doesNotContain("RESTART WITH");
+            assertThat(BLOCCO_SUCCESSIVO)
+                    .as("il blocco successivo deve stare sopra l'ultimo id riservato")
+                    .isGreaterThan(ULTIMO_ID);
+        }
+    }
+
+    /**
+     * Esiste un changeSet che fa fallire la migration se il cablaggio è incompleto.
+     *
+     * <p>Tutti gli INSERT sono condizionati, quindi un id già occupato produrrebbe una migration
+     * verde e una funzione FDR a cui manca un permesso: l'utente vedrebbe un 403 su una sola
+     * chiamata, settimane dopo, senza che nulla colleghi le due cose. {@code HALT} e non
+     * {@code WARN} perché una migration fallita si vede subito, un permesso concesso a metà no.
+     */
+    @Test
+    void unaMigrationConCablaggioIncompletoSiFerma() {
+        for (String ambiente : AMBIENTI) {
+            String corpo = autorizzazioni(ambiente);
+
+            assertThat(corpo)
+                    .as("%s deve verificare il cablaggio", ambiente)
+                    .contains("<preConditions onFail=\"HALT\"")
+                    .contains("<sqlCheck expectedResult=\"" + (ULTIMO_ID - PRIMO_ID + 1) + "\">");
+            assertThat(countOf(corpo, "<changeSet "))
+                    .as("%s: il changeSet di verifica e' separato da quello che scrive", ambiente)
+                    .isEqualTo(2);
+        }
+    }
+
+    /** Il rollback cancella in ordine inverso alle FK, che sono NO ACTION. */
+    @Test
+    void ilRollbackDelleAutorizzazioniRispettaLOrdineDelleDipendenze() {
+        for (String ambiente : AMBIENTI) {
+            String corpo = withoutXmlComments(autorizzazioni(ambiente));
+            int rollback = corpo.indexOf("<rollback>");
+            assertThat(rollback).as("%s deve essere reversibile", ambiente).isGreaterThan(0);
+
+            String coda = corpo.substring(rollback);
+            assertThat(coda.indexOf("DELETE FROM ${database.defaultSchemaName}.AUTH_GROUP_AUTH_FUNC"))
+                    .as("le associazioni vanno tolte per prime")
+                    .isLessThan(coda.indexOf("DELETE FROM ${database.defaultSchemaName}.AUTH_FUNCTION"));
+            assertThat(coda.indexOf("DELETE FROM ${database.defaultSchemaName}.AUTH_FUN_AUTH_PERM"))
+                    .as("i collegamenti prima dei permessi")
+                    .isLessThan(coda.indexOf("DELETE FROM ${database.defaultSchemaName}.AUTH_PERMISSION"));
+
+            // Cancellare per intervallo di id toglierebbe righe altrui se il blocco fosse finito
+            // a qualcun altro: stessa ragione per cui si inserisce per nome.
+            assertThat(coda)
+                    .as("%s non deve cancellare per intervallo di id", ambiente)
+                    .doesNotContain("BETWEEN " + PRIMO_ID);
+        }
+    }
 }
