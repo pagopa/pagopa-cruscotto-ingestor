@@ -27,6 +27,48 @@ on:
         options:
           - 'true'
           - 'false'
+      # ─── FDR ─────────────────────────────────────────────────────────────────
+      # Quattro interruttori e non uno solo, perche' il modulo e' condizionato DUE volte:
+      # fdr.enabled crea i bean, e ogni job ha poi il proprio interruttore. La distinzione non e'
+      # pedanteria — accendere la feature per provare configurazione e discovery NON deve far
+      # partire da solo un DAILY che scrive in banca dati.
+      #
+      # OGNI ESECUZIONE DICHIARA LO STATO COMPLETO. Il deploy usa "helm upgrade --set": cio' che
+      # non viene passato torna al valore di helm/values-<env>.yaml. Se questi input fossero
+      # facoltativi, un toggle del solo lato ADX riporterebbe FDR al valore del file, spegnendolo
+      # senza che nessuno lo abbia chiesto.
+      fdr_enabled:
+        required: true
+        type: choice
+        description: 'FDR: master switch (crea i bean, non avvia nulla da solo)'
+        default: 'false'
+        options:
+          - 'true'
+          - 'false'
+      fdr_daily:
+        required: true
+        type: choice
+        description: 'FDR: job DAILY (05:00, giornata precedente)'
+        default: 'false'
+        options:
+          - 'true'
+          - 'false'
+      fdr_command:
+        required: true
+        type: choice
+        description: 'FDR: poller BOOTSTRAP / REINGESTION'
+        default: 'false'
+        options:
+          - 'true'
+          - 'false'
+      fdr_retry:
+        required: true
+        type: choice
+        description: 'FDR: poller dei retry e delle giornate abbandonate'
+        default: 'false'
+        options:
+          - 'true'
+          - 'false'
 
 permissions:
   id-token: write
@@ -41,7 +83,53 @@ jobs:
     name: Set run mode
     environment: ${{ inputs.environment }}
     steps:
-      # SENZA QUESTO PASSO IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambia
+      # I job FDR girano solo se TUTTE E TRE le condizioni valgono — e' la regola di
+      # SchedulerModeReconciler, non una convenzione:
+      #     scheduler acceso  AND  modalita' che include l'ingestor  AND  fdr.enabled
+      # Alla partenza il reconciler pota dal job store i job FDR se anche una sola manca.
+      #
+      # Qui si distingue fra IMPOSSIBILE e INERTE, e il trattamento e' diverso:
+      #   - chiedere un job FDR con il master spento non puo' funzionare in nessuna modalita':
+      #     e' un errore e il workflow si ferma;
+      #   - chiederlo con lo scheduler spento o in sola ricerca massiva e' una combinazione
+      #     legittima — si sta mettendo in pausa — ma i job non partiranno. Si avverte, non si
+      #     blocca, perche' bloccare impedirebbe di fermare un ambiente senza prima riscrivere
+      #     tutti gli interruttori FDR.
+      - name: Check the requested combination
+        shell: bash
+        env:
+          MODE: ${{ inputs.mode }}
+          SCHEDULER: ${{ inputs.enabled }}
+          FDR_MASTER: ${{ inputs.fdr_enabled }}
+          FDR_DAILY: ${{ inputs.fdr_daily }}
+          FDR_COMMAND: ${{ inputs.fdr_command }}
+          FDR_RETRY: ${{ inputs.fdr_retry }}
+        run: |
+          set -euo pipefail
+
+          richiesti=""
+          [ "$FDR_DAILY" = "true" ]   && richiesti="$richiesti DAILY"
+          [ "$FDR_COMMAND" = "true" ] && richiesti="$richiesti COMMAND"
+          [ "$FDR_RETRY" = "true" ]   && richiesti="$richiesti RETRY"
+
+          if [ -n "$richiesti" ] && [ "$FDR_MASTER" != "true" ]; then
+            echo "ERRORE: richiesti i job FDR ($richiesti ) con fdr_enabled=false."
+            echo "Il master crea i bean: senza, i job non esistono e nessuna modalita' li avvia."
+            exit 1
+          fi
+
+          if [ "$FDR_MASTER" = "true" ] && [ "$SCHEDULER" != "true" ]; then
+            echo "::warning::FDR acceso ma scheduler spento: nessun job FDR verra' schedulato."
+          fi
+
+          if [ "$FDR_MASTER" = "true" ] && [ "$MODE" = "MASSIVE_SEARCH" ]; then
+            echo "::warning::FDR acceso in sola ricerca massiva: i job FDR appartengono al lato"
+            echo "::warning::ingestione e verranno potati dal job store all'avvio."
+          fi
+
+          echo "Combinazione accettata."
+
+      # SENZA QUESTI DUE PASSI IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambia
       # modalita', la pipeline passa verde, e l'ingestor continua a girare.
       #
       # APP_MODE e SCHEDULER_ENABLED vivono in envConfig, cioe' in una ConfigMap che il Deployment
@@ -78,6 +166,10 @@ jobs:
             --set microservice-chart.azure.workloadIdentityClientId=${{ vars.WORKLOAD_IDENTITY_ID }}
             --set-string microservice-chart.envConfig.APP_MODE=${{ inputs.mode }}
             --set-string microservice-chart.envConfig.SCHEDULER_ENABLED=${{ inputs.enabled }}
+            --set-string microservice-chart.envConfig.FDR_ENABLED=${{ inputs.fdr_enabled }}
+            --set-string microservice-chart.envConfig.FDR_DAILY_ENABLED=${{ inputs.fdr_daily }}
+            --set-string microservice-chart.envConfig.FDR_COMMAND_ENABLED=${{ inputs.fdr_command }}
+            --set-string microservice-chart.envConfig.FDR_RETRY_POLL_ENABLED=${{ inputs.fdr_retry }}
             --set-string microservice-chart.podAnnotations.rolloutTrigger=${{ steps.rollout.outputs.timestamp }}
           timeout: '10m0s'
 
@@ -127,10 +219,15 @@ jobs:
       - name: Log status
         shell: bash
         run: |
-          echo "Environment:        ${{ inputs.environment }}"
-          echo "APP_MODE:           ${{ inputs.mode }}"
-          echo "SCHEDULER_ENABLED:  ${{ inputs.enabled }}"
-          echo "Rollout trigger:    ${{ steps.rollout.outputs.timestamp }}"
+          echo "Environment:             ${{ inputs.environment }}"
+          echo "APP_MODE:                ${{ inputs.mode }}"
+          echo "SCHEDULER_ENABLED:       ${{ inputs.enabled }}"
+          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}"
+          echo "FDR_DAILY_ENABLED:       ${{ inputs.fdr_daily }}"
+          echo "FDR_COMMAND_ENABLED:     ${{ inputs.fdr_command }}"
+          echo "FDR_RETRY_POLL_ENABLED:  ${{ inputs.fdr_retry }}"
+          echo "Rollout trigger:         ${{ steps.rollout.outputs.timestamp }}"
           echo ""
-          echo "I pod sono stati sostituiti e sono pronti: la modalita' si applica all'avvio,"
-          echo "quindi un toggle senza rollout non avrebbe alcun effetto sul processo in esecuzione."
+          echo "I pod sono stati sostituiti e sono pronti: modalita' e interruttori si applicano"
+          echo "all'avvio, quindi un toggle senza rollout non avrebbe alcun effetto sul processo"
+          echo "in esecuzione. Questi sono i valori effettivi, non un'intenzione."

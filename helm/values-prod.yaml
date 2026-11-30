@@ -88,6 +88,21 @@ microservice-chart:
     APP_MODE: "BOTH"
     SCHEDULER_ENABLED: "true"
     INGESTION_QUARTZ_ENABLED: "true"
+    # FDR. Presenti in modo che le chiavi esistano nella ConfigMap a ogni deploy, come per
+    # APP_MODE: il toggle (05_toggle_ingestion) le sovrascrive con --set, ma cio' che il toggle
+    # non passa torna A QUESTI VALORI. Senza dichiararle qui, un toggle che accende FDR verrebbe
+    # annullato in silenzio dal primo deploy successivo.
+    #
+    # Quattro interruttori perche' il modulo e' condizionato due volte: FDR_ENABLED crea i bean,
+    # i tre job hanno poi il proprio. Accendere il master senza i job e' la condizione voluta per
+    # verificare configurazione e discovery senza che un DAILY scriva in banca dati.
+    #
+    # Spenti: FDR non e' ancora rilasciato. Quando lo sara', questa e' la riga da cambiare perche'
+    # lo stato sopravviva ai deploy.
+    FDR_ENABLED: "false"
+    FDR_DAILY_ENABLED: "false"
+    FDR_COMMAND_ENABLED: "false"
+    FDR_RETRY_POLL_ENABLED: "false"
     SPRING_DATASOURCE_URL: "jdbc:postgresql://pagopa-p-itn-crusc8-flexible-postgresql.postgres.database.azure.com:5432/cruscotto?sslmode=require&prepareThreshold=0&reWriteBatchedInserts=true"
     SPRING_DATASOURCE_USERNAME: "cruscotto"
     SPRING_LIQUIBASE_ENABLED: "false"
