@@ -35,13 +35,17 @@ on:
       #
       # OGNI ESECUZIONE DICHIARA LO STATO COMPLETO. Il deploy usa "helm upgrade --set": cio' che
       # non viene passato torna al valore di helm/values-<env>.yaml. Se questi input fossero
-      # facoltativi, un toggle del solo lato ADX riporterebbe FDR al valore del file, spegnendolo
-      # senza che nessuno lo abbia chiesto.
+      # facoltativi, un toggle del solo lato ADX riporterebbe FDR al valore del file.
+      #
+      # I DEFAULT SONO ACCESI, allineati alla baseline dei values: la baseline voluta e' il
+      # componente completo in esercizio. Lasciarli spenti qui sarebbe una trappola — chi apre
+      # questo form per cambiare la sola modalita' si troverebbe i campi FDR prevalorizzati a
+      # false e, confermando, spegnerebbe FDR senza averlo chiesto.
       fdr_enabled:
         required: true
         type: choice
         description: 'FDR: master switch (crea i bean, non avvia nulla da solo)'
-        default: 'false'
+        default: 'true'
         options:
           - 'true'
           - 'false'
@@ -49,7 +53,7 @@ on:
         required: true
         type: choice
         description: 'FDR: job DAILY (05:00, giornata precedente)'
-        default: 'false'
+        default: 'true'
         options:
           - 'true'
           - 'false'
@@ -57,7 +61,7 @@ on:
         required: true
         type: choice
         description: 'FDR: poller BOOTSTRAP / REINGESTION'
-        default: 'false'
+        default: 'true'
         options:
           - 'true'
           - 'false'
@@ -65,7 +69,7 @@ on:
         required: true
         type: choice
         description: 'FDR: poller dei retry e delle giornate abbandonate'
-        default: 'false'
+        default: 'true'
         options:
           - 'true'
           - 'false'
