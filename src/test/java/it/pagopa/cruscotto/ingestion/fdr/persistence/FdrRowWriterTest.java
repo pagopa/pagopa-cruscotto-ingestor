@@ -1,5 +1,6 @@
 package it.pagopa.cruscotto.ingestion.fdr.persistence;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagraficaResolver;
 import it.pagopa.cruscotto.ingestion.config.DbSchemaConfig;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.storage.FdrBlobFile;
@@ -42,7 +43,7 @@ class FdrRowWriterTest {
 
     @Test
     void laPartizioneVieneVerificataPrimaDiAprireLaSessione() {
-        FdrWriteSession session = writer().openSession(file(), FdrDayFence.NONE);
+        FdrWriteSession session = writer().openSession(file(), FdrDayFence.NONE, "test-run");
 
         verify(partitionGuard).requireExplicitPartition(FdrDataset.FLUSSI_RENDICONTAZIONE, DAY);
         assertThat(session).isNotNull();
@@ -60,7 +61,8 @@ class FdrRowWriterTest {
                 .when(partitionGuard).requireExplicitPartition(FdrDataset.IUV_RENDICONTATI, DAY);
 
         assertThatThrownBy(() -> writer().openSession(
-                new FdrWriteContext(FdrDataset.IUV_RENDICONTATI, DAY, "20260915/iuv-1.csv.gz"), FdrDayFence.NONE))
+                new FdrWriteContext(FdrDataset.IUV_RENDICONTATI, DAY, "20260915/iuv-1.csv.gz"),
+                FdrDayFence.NONE, "test-run"))
                 .isInstanceOf(FdrPersistenceException.class)
                 .extracting(e -> ((FdrPersistenceException) e).kind())
                 .isEqualTo(FdrPersistenceException.Kind.MISSING_PARTITION);
@@ -71,7 +73,7 @@ class FdrRowWriterTest {
     /** La sessione riceve il contesto del file: dataset, giornata della cartella, nome del blob. */
     @Test
     void laSessionePortaIlContestoDelFile() {
-        FdrWriteResult result = writer().openSession(file(), FdrDayFence.NONE).complete();
+        FdrWriteResult result = writer().openSession(file(), FdrDayFence.NONE, "test-run").complete();
 
         assertThat(result.dataset()).isEqualTo(FdrDataset.FLUSSI_RENDICONTAZIONE);
         assertThat(result.businessDay()).isEqualTo(DAY);
@@ -83,6 +85,7 @@ class FdrRowWriterTest {
         FdrProperties properties = new FdrProperties();
         properties.getProcessing().setBatchSize(1000);
         return new FdrRowWriter(jdbcTemplate, transactionManager, partitionGuard,
+                FdrAnagraficaResolver.NONE,
                 new DbSchemaConfig(), properties);
     }
 

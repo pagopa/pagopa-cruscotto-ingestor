@@ -24,6 +24,12 @@ import java.time.LocalDateTime;
  *                     quoted in others
  * @param uniqueId     the revision this transfer belongs to; a logical link, not a foreign key
  * @param insertedTimestamp the source timestamp, preserved verbatim across reingestions
+ * @param paEmittenteId the resolved {@code ANAG_PA_EMITTENTE} id, {@code null} until the write
+ *                      session resolves it — and still {@code null} afterwards if it could not be
+ *                      resolved, which is a state the reader must be able to tell apart from "the
+ *                      file had no code"
+ * @param pspId         the resolved {@code ANAG_PSP} id, same contract
+ * @param intermediarioPspId the resolved {@code ANAG_INTERMEDIARIO_PSP} id, same contract
  */
 public record FdrIuvRow(
         LocalDate dateInserted,
@@ -39,10 +45,37 @@ public record FdrIuvRow(
         String psp,
         String intPsp,
         String uniqueId,
-        LocalDateTime insertedTimestamp) implements FdrBusinessRow {
+        LocalDateTime insertedTimestamp,
+        Integer paEmittenteId,
+        Short pspId,
+        Short intermediarioPspId) implements FdrBusinessRow {
+
+    /**
+     * The row as the reader produces it, with the anagrafica ids still unresolved.
+     *
+     * <p>Resolution needs a database round trip, so it cannot happen while the CSV is being
+     * parsed: it belongs to the write session, which already works a batch at a time and can
+     * therefore look up each distinct code once instead of once per row.
+     */
+    public FdrIuvRow(LocalDate dateInserted, String iuv, String iur, BigDecimal importo,
+                     Integer codEsito, LocalDateTime dataEsitoSingoloPagamento, Integer idsp,
+                     String idFlusso, LocalDateTime dataOraFlusso, String idDominio, String psp,
+                     String intPsp, String uniqueId, LocalDateTime insertedTimestamp) {
+        this(dateInserted, iuv, iur, importo, codEsito, dataEsitoSingoloPagamento, idsp, idFlusso,
+                dataOraFlusso, idDominio, psp, intPsp, uniqueId, insertedTimestamp,
+                null, null, null);
+    }
 
     @Override
     public FdrDataset dataset() {
         return FdrDataset.IUV_RENDICONTATI;
+    }
+
+    @Override
+    public FdrIuvRow withAnagraficaIds(Integer paEmittenteId, Short pspId,
+                                       Short intermediarioPspId) {
+        return new FdrIuvRow(dateInserted, iuv, iur, importo, codEsito, dataEsitoSingoloPagamento,
+                idsp, idFlusso, dataOraFlusso, idDominio, psp, intPsp, uniqueId, insertedTimestamp,
+                paEmittenteId, pspId, intermediarioPspId);
     }
 }

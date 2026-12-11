@@ -37,8 +37,8 @@ final class FdrIuvInsert implements FdrInsertStatement {
     public String sql(String schema) {
         return "INSERT INTO " + schema + ".FDR_IUV_RENDICONTATI "
                 + "(ID, DATE_INSERTED, IUV, IUR, IMPORTO, COD_ESITO, DATA_ESITO_SINGOLO_PAGAMENTO, "
-                + "IDSP, ID_FLUSSO, DATA_ORA_FLUSSO, ID_DOMINIO, PSP, INT_PSP, UNIQUE_ID, "
-                + "INSERTED_TIMESTAMP) "
+                + "IDSP, ID_FLUSSO, DATA_ORA_FLUSSO, UNIQUE_ID, INSERTED_TIMESTAMP, "
+                + "PA_EMITTENTE_ID, PSP_ID, INTERMEDIARIO_PSP_ID) "
                 + "VALUES (nextval('" + schema + ".SQ_FDR_IUV_RENDICONTATI'), "
                 + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     }
@@ -55,10 +55,10 @@ final class FdrIuvInsert implements FdrInsertStatement {
         FdrInsertStatement.setInteger(ps, 7, iuv.idsp());
         ps.setString(8, iuv.idFlusso());
         FdrInsertStatement.setTimestamp(ps, 9, iuv.dataOraFlusso());
-        ps.setString(10, iuv.idDominio());
-        ps.setString(11, iuv.psp());
-        ps.setString(12, iuv.intPsp());
-        ps.setString(13, iuv.uniqueId());
-        FdrInsertStatement.setTimestamp(ps, 14, iuv.insertedTimestamp());
+        ps.setString(10, iuv.uniqueId());
+        FdrInsertStatement.setTimestamp(ps, 11, iuv.insertedTimestamp());
+        FdrInsertStatement.setInteger(ps, 12, iuv.paEmittenteId());
+        FdrInsertStatement.setSmallInt(ps, 13, iuv.pspId());
+        FdrInsertStatement.setSmallInt(ps, 14, iuv.intermediarioPspId());
     }
 }

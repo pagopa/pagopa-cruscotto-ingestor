@@ -45,8 +45,8 @@ final class FdrFlussoInsert implements FdrInsertStatement {
     public String sql(String schema) {
         return "INSERT INTO " + schema + ".FDR_FLUSSI_RENDICONTAZIONE "
                 + "(ID, DATE_INSERTED, INSERTED_TIMESTAMP, ID_FLUSSO, DATA_ORA_FLUSSO, "
-                + "DATA_REGOLAMENTO, CAUSALE, NUM_PAGAMENTI, SOMMA_VERSATA, ID_DOMINIO, PSP, "
-                + "INT_PSP, UNIQUE_ID, ALL_DATES) "
+                + "DATA_REGOLAMENTO, CAUSALE, NUM_PAGAMENTI, SOMMA_VERSATA, UNIQUE_ID, "
+                + "ALL_DATES, PA_EMITTENTE_ID, PSP_ID, INTERMEDIARIO_PSP_ID) "
                 + "VALUES (nextval('" + schema + ".SQ_FDR_FLUSSI_RENDICONTAZIONE'), "
                 + "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
     }
@@ -62,10 +62,10 @@ final class FdrFlussoInsert implements FdrInsertStatement {
         ps.setString(6, flusso.causale());
         FdrInsertStatement.setInteger(ps, 7, flusso.numPagamenti());
         FdrInsertStatement.setDecimal(ps, 8, flusso.sommaVersata());
-        ps.setString(9, flusso.idDominio());
-        ps.setString(10, flusso.psp());
-        ps.setString(11, flusso.intPsp());
-        ps.setString(12, flusso.uniqueId());
-        ps.setString(13, flusso.allDates());
+        ps.setString(9, flusso.uniqueId());
+        ps.setString(10, flusso.allDates());
+        FdrInsertStatement.setInteger(ps, 11, flusso.paEmittenteId());
+        FdrInsertStatement.setSmallInt(ps, 12, flusso.pspId());
+        FdrInsertStatement.setSmallInt(ps, 13, flusso.intermediarioPspId());
     }
 }

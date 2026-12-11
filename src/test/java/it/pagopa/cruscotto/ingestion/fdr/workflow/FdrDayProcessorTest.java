@@ -1,5 +1,7 @@
 package it.pagopa.cruscotto.ingestion.fdr.workflow;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagType;
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrAnagUnresolvedSummary;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrBatchHandler;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileFormatException;
@@ -48,6 +50,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.doThrow;
 
 /**
  * Il core di giornata: discovery, due dataset, esito.
@@ -181,7 +184,7 @@ class FdrDayProcessorTest {
                 .assertThatThrownBy(() -> processor.process(lease(), FdrDayScope.RESUME))
                 .isInstanceOf(it.pagopa.cruscotto.ingestion.fdr.persistence.FdrLeaseLostException.class);
 
-        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any(), any());
         verify(statusRepository, never()).complete(anyLong(), any(), any(), any());
     }
 
@@ -247,7 +250,7 @@ class FdrDayProcessorTest {
                 .as("se il possesso venisse rilasciato a meta' giornata, il secondo dataset "
                         + "morirebbe con una perdita di lease inventata")
                 .isEqualTo(FdrProcessingStatus.COMPLETED);
-        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any(), any());
     }
 
     /**
@@ -352,7 +355,7 @@ class FdrDayProcessorTest {
                         file(FdrDataset.FLUSSI_RENDICONTAZIONE, 2)),
                 List.of(file(FdrDataset.IUV_RENDICONTATI)));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any()))
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
                 .thenAnswer(invocation -> session(write(0, 0, FdrTruncationSummary.none())))
                 .thenAnswer(invocation -> session(write(100, 0, FdrTruncationSummary.none())))
                 .thenAnswer(invocation -> session(write(10, 0, FdrTruncationSummary.none())));
@@ -402,11 +405,11 @@ class FdrDayProcessorTest {
         when(fileReader.read(any(), eq(pieno), any(), any())).thenReturn(read(100, 100, 0));
         when(fileReader.read(any(), eq(vuoto), any(), any())).thenReturn(read(0, 0, 0));
         when(fileReader.read(any(), eq(iuv), any(), any())).thenReturn(read(50, 50, 0));
-        when(rowWriter.openSession(eq(pieno), any()))
+        when(rowWriter.openSession(eq(pieno), any(), any()))
                 .thenAnswer(invocation -> session(write(100, 0, FdrTruncationSummary.none())));
-        when(rowWriter.openSession(eq(vuoto), any()))
+        when(rowWriter.openSession(eq(vuoto), any(), any()))
                 .thenAnswer(invocation -> session(write(0, 0, FdrTruncationSummary.none())));
-        when(rowWriter.openSession(eq(iuv), any()))
+        when(rowWriter.openSession(eq(iuv), any(), any()))
                 .thenAnswer(invocation -> session(write(50, 0, FdrTruncationSummary.none())));
 
         FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
@@ -425,7 +428,7 @@ class FdrDayProcessorTest {
         givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
         givenSessions();
         when(fileReader.read(any(), any(), any(), any())).thenReturn(read(100, 95, 5));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any()))
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
                 .thenAnswer(invocation -> session(write(95, 0, FdrTruncationSummary.none())));
 
         FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
@@ -538,7 +541,7 @@ class FdrDayProcessorTest {
     void unaPartizioneMancanteFallisceSenzaRitentare() {
         givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenThrow(new FdrPersistenceException(
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenThrow(new FdrPersistenceException(
                 FdrPersistenceException.Kind.MISSING_PARTITION, "no partition"));
 
         FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
@@ -635,7 +638,7 @@ class FdrDayProcessorTest {
                 .isEqualTo(FdrProcessingStatus.COMPLETED);
         // Una sola sessione di scrittura: quella degli IUV. Se ne aprisse due, i FLUSSI
         // verrebbero riscritti sopra se stessi.
-        verify(rowWriter, times(1)).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, times(1)).openSession(any(FdrBlobFile.class), any(), any());
     }
 
     /**
@@ -658,7 +661,7 @@ class FdrDayProcessorTest {
 
         assertThat(day.datasets().get(FdrDataset.IUV_RENDICONTATI).status())
                 .isEqualTo(FdrProcessingStatus.COMPLETED_WITH_WARNING);
-        verify(rowWriter, times(1)).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, times(1)).openSession(any(FdrBlobFile.class), any(), any());
     }
 
     /**
@@ -804,7 +807,7 @@ class FdrDayProcessorTest {
                 lease(FdrProcessingStatus.WAITING_RETRY, FdrProcessingStatus.WAITING_RETRY),
                 FdrDayScope.RESUME);
 
-        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any(), any());
     }
 
     /**
@@ -824,7 +827,7 @@ class FdrDayProcessorTest {
                 lease(FdrProcessingStatus.COMPLETED, FdrProcessingStatus.COMPLETED),
                 FdrDayScope.RESUME);
 
-        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any(), any());
         assertThat(day.status()).isEqualTo(FdrProcessingStatus.COMPLETED);
     }
 
@@ -851,7 +854,7 @@ class FdrDayProcessorTest {
                 FdrDayScope.RESUME);
 
         verify(rowWriter, times(2))
-                .openSession(any(FdrBlobFile.class), any());
+                .openSession(any(FdrBlobFile.class), any(), any());
         verify(fileRepository, times(2)).begin(anyLong(), any(), any(), anyInt(), any());
     }
 
@@ -869,7 +872,7 @@ class FdrDayProcessorTest {
         processor.process(lease(FdrProcessingStatus.COMPLETED, FdrProcessingStatus.COMPLETED),
                 FdrDayScope.REBUILD);
 
-        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any());
+        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any(), any());
     }
 
     // ─── Stato persistito ────────────────────────────────────────────────────────
@@ -920,13 +923,13 @@ class FdrDayProcessorTest {
 
     private void givenSessions() {
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any()))
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
                 .thenAnswer(invocation -> session(write(0, 0, FdrTruncationSummary.none())));
     }
 
     private void givenFile(FdrFileReadResult read, FdrWriteResult write) {
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any()))
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
                 .thenAnswer(invocation -> session(write));
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenReturn(read);
@@ -948,8 +951,14 @@ class FdrDayProcessorTest {
 
     private static FdrWriteResult write(long inserted, long rejected,
                                         FdrTruncationSummary truncation) {
+        return write(inserted, rejected, truncation, FdrAnagUnresolvedSummary.none());
+    }
+
+    private static FdrWriteResult write(long inserted, long rejected,
+                                        FdrTruncationSummary truncation,
+                                        FdrAnagUnresolvedSummary anag) {
         return new FdrWriteResult(FdrDataset.FLUSSI_RENDICONTAZIONE, DAY, "20260915/f.csv.gz",
-                inserted + rejected, inserted, rejected, 1, 1, 0, truncation, Map.of(),
+                inserted + rejected, inserted, rejected, 1, 1, 0, truncation, anag, Map.of(),
                 List.of(), 10);
     }
 
@@ -967,5 +976,121 @@ class FdrDayProcessorTest {
                 eq(FdrEventType.RETRY_SCHEDULED), any(), any(), any(), any(), any());
         verify(statusRepository, never()).complete(anyLong(), any(), any(),
                 eq(NOW.plusSeconds(3600)));
+    }
+
+    // ─── ANAGRAFICA_RESOLUTION_FAILED ────────────────────────────────────────────
+
+    /**
+     * Nessun evento quando tutto si risolve, ed e' il caso normale.
+     *
+     * <p>Lo e' <strong>anche</strong> su un file pieno di codici che il registro non aveva mai
+     * visto: un codice sconosciuto viene registrato e risolto, non segnalato. Un evento che
+     * comparisse tutti i giorni smetterebbe di essere un segnale — e' la lezione gia' pagata con
+     * {@code SOURCE_VALUE_TRUNCATED}, che il cliente ha fatto rimuovere proprio per questo.
+     */
+    @Test
+    void nessunEventoAnagraficoQuandoTuttoSiRisolve() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(100, 100, 0), write(100, 0, FdrTruncationSummary.none()));
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        verify(eventRepository, never()).record(anyLong(), any(), any(), any(), any(),
+                eq(FdrEventType.ANAGRAFICA_RESOLUTION_FAILED), any(), any(), any(), any(), any());
+    }
+
+    /**
+     * Un evento per file, con i conteggi separati per tipo e il totale delle righe impattate.
+     *
+     * <p>Per tipo ci sono <strong>due</strong> numeri e non e' ridondanza: i codici distinti dicono
+     * quanto e' largo il problema, le righe quanto e' profondo. Tre codici irrisolti possono valere
+     * una riga o un milione.
+     */
+    @Test
+    void unEventoPerFileConConteggiPerTipoERighe() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(100, 100, 0),
+                write(100, 0, FdrTruncationSummary.none(), anagUnresolved()));
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        // Due file nella giornata, quindi due eventi: la granularita' e' il FILE, non la giornata
+        // e non il batch JDBC. Un evento per giornata nasconderebbe quale file ha il problema; uno
+        // per batch ne produrrebbe centinaia per file.
+        ArgumentCaptor<String> detail = ArgumentCaptor.forClass(String.class);
+        verify(eventRepository, times(2)).record(anyLong(), any(), any(), any(), any(),
+                eq(FdrEventType.ANAGRAFICA_RESOLUTION_FAILED), eq(FdrEventType.WARNING),
+                eq("ANAG_UNRESOLVED"), eq("FDR anagrafica codes left unresolved"),
+                detail.capture(), any());
+
+        assertThat(detail.getValue())
+                .contains("pa_emittente_codes=2").contains("pa_emittente_rows=30")
+                .contains("psp_codes=1").contains("psp_rows=5")
+                .contains("intermediario_psp_codes=0").contains("intermediario_psp_rows=0")
+                .contains("rows=32")
+                .contains("sample=PA_EMITTENTE:00242200517");
+        assertThat(detail.getValue().length())
+                .as("la colonna DETAIL e' VARCHAR(4000)")
+                .isLessThanOrEqualTo(4000);
+    }
+
+    /**
+     * Il messaggio e' statico e non porta dati: i valori stanno nel dettaglio.
+     *
+     * <p>E' la regola di logging del progetto applicata all'audit, e qui ha una ragione in piu':
+     * un messaggio che varia non e' raggruppabile, e il primo uso di questo evento sara' proprio
+     * contare quante volte e' successo.
+     */
+    @Test
+    void ilMessaggioDellEventoAnagraficoEStatico() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(10, 10, 0), write(10, 0, FdrTruncationSummary.none(), anagUnresolved()));
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        ArgumentCaptor<String> message = ArgumentCaptor.forClass(String.class);
+        verify(eventRepository, atLeastOnce()).record(anyLong(), any(), any(), any(), any(),
+                eq(FdrEventType.ANAGRAFICA_RESOLUTION_FAILED), any(), any(), message.capture(),
+                any(), any());
+
+        assertThat(message.getValue()).doesNotContain("00242200517").doesNotContain("=");
+    }
+
+    /**
+     * Un guasto nella scrittura dell'evento non cambia l'esito della giornata.
+     *
+     * <p>L'evento si scrive <strong>dopo</strong> il commit del dato business. Propagare
+     * renderebbe il dataset ritentabile, e il tentativo successivo riscriverebbe righe gia'
+     * presenti: la scrittura FDR e' un INSERT fedele, senza deduplica, quindi X ed N tornerebbero
+     * comunque a combaciare e nessun contatore lo direbbe. Un problema di audit diventerebbe una
+     * giornata duplicata.
+     */
+    @Test
+    void unGuastoDellEventoAnagraficoNonCambiaLEsitoDellaGiornata() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(100, 100, 0),
+                write(100, 0, FdrTruncationSummary.none(), anagUnresolved()));
+        doThrow(new org.springframework.dao.DataIntegrityViolationException("audit giu'"))
+                .when(eventRepository).record(anyLong(), any(), any(), any(), any(),
+                        eq(FdrEventType.ANAGRAFICA_RESOLUTION_FAILED), any(), any(), any(), any(),
+                        any());
+
+        FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(day.status())
+                .as("l'audit non deve poter far cadere una giornata gia' scritta")
+                .isEqualTo(FdrProcessingStatus.COMPLETED);
+    }
+
+    /** Due codici PA su 30 righe, un PSP su 5; una riga ha entrambi mancanti, quindi 32 impattate. */
+    private static FdrAnagUnresolvedSummary anagUnresolved() {
+        return new FdrAnagUnresolvedSummary(
+                Map.of(FdrAnagType.PA_EMITTENTE, 2L, FdrAnagType.PSP, 1L,
+                        FdrAnagType.INTERMEDIARIO_PSP, 0L),
+                Map.of(FdrAnagType.PA_EMITTENTE, 30L, FdrAnagType.PSP, 5L,
+                        FdrAnagType.INTERMEDIARIO_PSP, 0L),
+                32L,
+                List.of("PA_EMITTENTE:00242200517", "PA_EMITTENTE:80000610511", "PSP:ABI08811"),
+                false);
     }
 }

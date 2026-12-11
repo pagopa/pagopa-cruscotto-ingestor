@@ -1,5 +1,8 @@
 package it.pagopa.cruscotto.ingestion.fdr.persistence;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagLookup;
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagType;
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagraficaResolver;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrBusinessRow;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFlussoRow;
 import it.pagopa.cruscotto.ingestion.util.LogDetails;
@@ -43,9 +46,12 @@ public class FdrWriteSession {
     private final String sql;
     private final int batchSize;
     private final FdrDayFence fence;
+    private final FdrAnagraficaResolver anagraficaResolver;
+    private final String runId;
     private final long startedAt = System.currentTimeMillis();
 
     private final FdrTruncationTally truncations = new FdrTruncationTally();
+    private final FdrAnagUnresolvedTally anagUnresolved = new FdrAnagUnresolvedTally();
     private final List<FdrPersistenceError> errorSample = new ArrayList<>();
     /**
      * Conteggio completo per categoria, accanto al campione limitato.
@@ -67,8 +73,10 @@ public class FdrWriteSession {
 
     FdrWriteSession(FdrWriteContext context, JdbcTemplate jdbcTemplate,
                     TransactionTemplate transactionTemplate, String schema, int batchSize,
-                    FdrDayFence fence) {
+                    FdrDayFence fence, FdrAnagraficaResolver anagraficaResolver, String runId) {
         this.fence = fence;
+        this.anagraficaResolver = Objects.requireNonNull(anagraficaResolver, "anagraficaResolver");
+        this.runId = runId;
         this.context = context;
         this.jdbcTemplate = jdbcTemplate;
         this.transactionTemplate = transactionTemplate;
@@ -112,8 +120,6 @@ public class FdrWriteSession {
      * recorded in the tally.
      */
     private List<FdrBusinessRow> prepare(List<? extends FdrBusinessRow> batch, long firstOrdinal) {
-        List<FdrBusinessRow> prepared = new ArrayList<>(batch.size());
-        long ordinal = firstOrdinal;
         for (FdrBusinessRow row : batch) {
             Objects.requireNonNull(row, "row");
             if (row.dataset() != context.dataset()) {
@@ -121,11 +127,55 @@ public class FdrWriteSession {
                         "Row of dataset " + row.dataset() + " handed to a "
                                 + context.dataset() + " write session");
             }
-            prepared.add(row instanceof FdrFlussoRow flusso ? withPersistedCausale(flusso, ordinal)
-                    : row);
+        }
+
+        // La risoluzione anagrafica sta QUI, e il punto non e' l'ordine delle righe ma la
+        // transazione: prepare() gira PRIMA del ciclo di write(), quindi fuori dalla transazione
+        // del batch business. AnagraficaService usa REQUIRES_NEW e committa per conto suo — un
+        // rollback del batch lascia i codici registrati, che e' innocuo: una riga di registro in
+        // piu' non e' un errore. Il contrario — tenere la registrazione dentro la transazione
+        // business — allungherebbe la transazione di un giro sul registro per ogni batch.
+        FdrAnagLookup anagrafiche = anagraficaResolver.resolve(batch, runId);
+
+        List<FdrBusinessRow> prepared = new ArrayList<>(batch.size());
+        long ordinal = firstOrdinal;
+        for (FdrBusinessRow row : batch) {
+            FdrBusinessRow shortened = row instanceof FdrFlussoRow flusso
+                    ? withPersistedCausale(flusso, ordinal)
+                    : row;
+            Integer paId = anagrafiche.paEmittenteId(shortened.idDominio());
+            Short pspId = anagrafiche.pspId(shortened.psp());
+            Short intId = anagrafiche.intermediarioPspId(shortened.intPsp());
+
+            // La diagnostica si costruisce QUI e non dal lookup, perche' qui si sa anche quante
+            // RIGHE sono state colpite: il lookup conosce solo i codici, e tre codici irrisolti
+            // possono valere una riga o un milione.
+            boolean mancante = tally(FdrAnagType.PA_EMITTENTE, shortened.idDominio(), paId);
+            mancante |= tally(FdrAnagType.PSP, shortened.psp(), pspId);
+            mancante |= tally(FdrAnagType.INTERMEDIARIO_PSP, shortened.intPsp(), intId);
+            anagUnresolved.endRow(mancante);
+
+            prepared.add(shortened.withAnagraficaIds(paId, pspId, intId));
             ordinal++;
         }
         return prepared;
+    }
+
+    /**
+     * Registra un codice presente che non e' diventato un id.
+     *
+     * <p>Il controllo sul codice vuoto e' la meta' che conta: un campo assente dal CSV non e' una
+     * risoluzione fallita, e contarlo come tale renderebbe il numero illeggibile. Sui dati reali
+     * misurati non esistono codici vuoti, ma e' una proprieta' dei file di oggi, non del tracciato.
+     *
+     * @return {@code true} se il codice c'era e l'id manca
+     */
+    private boolean tally(FdrAnagType type, String codice, Number id) {
+        if (id != null || codice == null || codice.isBlank()) {
+            return false;
+        }
+        anagUnresolved.record(type, codice);
+        return true;
     }
 
     private FdrFlussoRow withPersistedCausale(FdrFlussoRow row, long ordinal) {
@@ -134,10 +184,17 @@ public class FdrWriteSession {
             return row;
         }
         truncations.record(FdrCausale.sourceLength(causale), ordinal);
+
+        // Gli id anagrafici vengono riportati invece di essere lasciati al default del costruttore
+        // breve. Oggi prepare() applica withAnagraficaIds DOPO questo passaggio, quindi
+        // ometterli non si vedrebbe; basterebbe invertire i due passi perche' ogni riga con la
+        // causale accorciata - una su cinque - perdesse i riferimenti, in silenzio e solo su
+        // quelle righe.
         return new FdrFlussoRow(row.dateInserted(), row.insertedTimestamp(), row.idFlusso(),
                 row.dataOraFlusso(), row.dataRegolamento(), FdrCausale.toPersisted(causale),
                 row.numPagamenti(), row.sommaVersata(), row.idDominio(), row.psp(), row.intPsp(),
-                row.uniqueId(), row.allDates());
+                row.uniqueId(), row.allDates(),
+                row.paEmittenteId(), row.pspId(), row.intermediarioPspId());
     }
 
     /**
@@ -243,7 +300,8 @@ public class FdrWriteSession {
         }
         completed = new FdrWriteResult(context.dataset(), context.businessDay(), context.blobName(),
                 rowsReceived, rowsInserted, rowsRejected, batchesAttempted, batchesSucceeded,
-                batchesSplit, truncations.toSummary(), Map.copyOf(rejectionsByCategory),
+                batchesSplit, truncations.toSummary(), anagUnresolved.toSummary(),
+                Map.copyOf(rejectionsByCategory),
                 List.copyOf(errorSample),
                 System.currentTimeMillis() - startedAt);
         logWrite(completed);
@@ -257,6 +315,13 @@ public class FdrWriteSession {
      * file's summary. {@code batches_split} is on it because it is the number that says a write
      * cost more than it should have, and {@code rows_rejected} because it is what keeps the day
      * from being {@code COMPLETED}.
+     *
+     * <p>I due contatori {@code anag_unresolved_*} sono il riassunto a video di cio' che l'evento
+     * {@code ANAGRAFICA_RESOLUTION_FAILED} porta in banca dati. Il normale e' zero su entrambi,
+     * <strong>anche</strong> su un file pieno di codici che il registro non aveva mai visto: un
+     * codice sconosciuto viene registrato e risolto. Un valore diverso da zero significa che il
+     * registro non ha risposto, e quelle righe sono state scritte con un riferimento nullo che
+     * nulla riempira' piu' — perche' con il modello finale il codice sorgente non e' in colonna.
      */
     private static void logWrite(FdrWriteResult result) {
         try (MdcScope ignored = MdcScope.phase("FDR_FILE_WRITE");
@@ -272,6 +337,8 @@ public class FdrWriteSession {
                      .with("batches_attempted", result.batchesAttempted())
                      .with("batches_split", result.batchesSplit())
                      .with("causale_truncated", result.truncation().affectedRows())
+                     .with("anag_unresolved_rows", result.anagUnresolved().impactedRows())
+                     .with("anag_unresolved_codes", result.anagUnresolved().totalCodes())
                      .with(LogFields.ELAPSED_MS, result.elapsedMs())) {
             log.info("Wrote FDR rows");
         }

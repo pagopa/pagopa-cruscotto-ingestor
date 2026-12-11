@@ -33,6 +33,19 @@ public final class FdrEventType {
     /** Righe scartate in lettura o rifiutate dal database, riassunte per file. */
     public static final String ROWS_DISCARDED = "ROWS_DISCARDED";
 
+    /**
+     * Codici presenti nel file che non sono diventati identificativi anagrafici.
+     *
+     * <p>Aggregato per file e tentativo, emesso <strong>solo</strong> quando ce n'e' almeno uno.
+     * Non copre il codice sconosciuto al registro, che non e' un errore: quello viene registrato e
+     * risolto. Copre il registro che non risponde e l'id fuori dal range della colonna.
+     *
+     * <p>Con il modello business a soli identificativi questo evento e' l'<em>unica</em> traccia a
+     * database del codice che non si e' potuto tradurre — la colonna sorgente non esiste piu'. Non
+     * e' pero' un backup: porta un campione limitato, non l'elenco.
+     */
+    public static final String ANAGRAFICA_RESOLUTION_FAILED = "ANAGRAFICA_RESOLUTION_FAILED";
+
     /** Guasto tecnico che ha impedito l'elaborazione: Azure, database, trasporto. */
     public static final String TECHNICAL_ERROR = "TECHNICAL_ERROR";
 

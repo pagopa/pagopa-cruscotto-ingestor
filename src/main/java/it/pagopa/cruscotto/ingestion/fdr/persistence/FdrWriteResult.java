@@ -46,6 +46,7 @@ public record FdrWriteResult(
         long batchesSucceeded,
         long batchesSplit,
         FdrTruncationSummary truncation,
+        FdrAnagUnresolvedSummary anagUnresolved,
         Map<FdrPersistenceError.Category, Long> rejectionsByCategory,
         List<FdrPersistenceError> errorSample,
         long elapsedMs) {

@@ -1,5 +1,6 @@
 package it.pagopa.cruscotto.ingestion.fdr.workflow;
 
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrAnagUnresolvedSummary;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrBatchHandler;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrBusinessRow;
@@ -259,7 +260,7 @@ class FdrFileLogLifecycleTest {
         FdrWriteSession session = mock(FdrWriteSession.class);
         when(session.progress()).thenReturn(new FdrWriteProgress(40_000, 39_998, 2, 0));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenThrow(new FdrFileFormatException(FdrFileFormatException.Kind.CORRUPT_ARCHIVE,
                         "gzip troncato"));
@@ -359,7 +360,7 @@ class FdrFileLogLifecycleTest {
         when(session.complete()).thenReturn(write(3_000, 0));
         when(session.progress()).thenReturn(new FdrWriteProgress(1_000, 1_000, 0, 0));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         // Tre batch da mille righe ciascuno. I batch devono contenere PIU' di una riga, altrimenti
         // "un aggiornamento per batch" e "uno per riga" darebbero lo stesso numero e il test non
         // distinguerebbe le due cose.
@@ -417,7 +418,7 @@ class FdrFileLogLifecycleTest {
         when(session.progress()).thenReturn(new FdrWriteProgress(10, 5, 5, 0));
         when(session.complete()).thenThrow(new IllegalStateException("connection reset"));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenReturn(read(10, 10, 0));
         givenDiscovery();
@@ -446,7 +447,7 @@ class FdrFileLogLifecycleTest {
         FdrWriteSession session = mock(FdrWriteSession.class);
         when(session.progress()).thenThrow(new IllegalStateException("audit snapshot down"));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenThrow(new FdrFileFormatException(FdrFileFormatException.Kind.CORRUPT_ARCHIVE,
                         "gzip troncato"));
@@ -474,7 +475,7 @@ class FdrFileLogLifecycleTest {
         when(session.complete()).thenReturn(write(2_000, 0));
         when(session.progress()).thenReturn(new FdrWriteProgress(1_000, 1_000, 0, 0));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenAnswer(invocation -> {
                     FdrBatchHandler<FdrBusinessRow> handler = invocation.getArgument(3);
@@ -580,7 +581,7 @@ class FdrFileLogLifecycleTest {
         when(session.progress()).thenReturn(new FdrWriteProgress(write.rowsReceived(),
                 write.rowsInserted(), write.rowsRejected(), write.truncation().affectedRows()));
         when(contentReader.open(any())).thenReturn(new ByteArrayInputStream(new byte[0]));
-        when(rowWriter.openSession(any(FdrBlobFile.class), any())).thenReturn(session);
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any())).thenReturn(session);
         when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
                 .thenReturn(read);
         givenDiscovery();
@@ -623,7 +624,8 @@ class FdrFileLogLifecycleTest {
     private static FdrWriteResult write(long inserted, long rejected,
                                         FdrTruncationSummary truncation) {
         return new FdrWriteResult(FdrDataset.FLUSSI_RENDICONTAZIONE, DAY, "20260915/f.csv.gz",
-                inserted + rejected, inserted, rejected, 1, 1, 0, truncation, Map.of(), List.of(), 10);
+                inserted + rejected, inserted, rejected, 1, 1, 0, truncation,
+                FdrAnagUnresolvedSummary.none(), Map.of(), List.of(), 10);
     }
 
     private static FdrBlobFile file(FdrDataset dataset) {

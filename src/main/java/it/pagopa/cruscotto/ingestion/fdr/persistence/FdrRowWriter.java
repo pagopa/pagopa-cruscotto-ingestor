@@ -1,6 +1,7 @@
 package it.pagopa.cruscotto.ingestion.fdr.persistence;
 
 import it.pagopa.cruscotto.ingestion.config.DbSchemaConfig;
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagraficaResolver;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.storage.FdrBlobFile;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -39,12 +40,14 @@ public class FdrRowWriter {
     private final JdbcTemplate jdbcTemplate;
     private final TransactionTemplate transactionTemplate;
     private final FdrPartitionGuard partitionGuard;
+    private final FdrAnagraficaResolver anagraficaResolver;
     private final String schema;
     private final int batchSize;
 
     public FdrRowWriter(JdbcTemplate jdbcTemplate,
                         PlatformTransactionManager transactionManager,
                         FdrPartitionGuard partitionGuard,
+                        FdrAnagraficaResolver anagraficaResolver,
                         DbSchemaConfig dbSchemaConfig,
                         FdrProperties fdrProperties) {
         this.jdbcTemplate = jdbcTemplate;
@@ -52,6 +55,7 @@ public class FdrRowWriter {
         this.transactionTemplate.setPropagationBehavior(
                 TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.partitionGuard = partitionGuard;
+        this.anagraficaResolver = anagraficaResolver;
         this.schema = dbSchemaConfig.getSchemaName();
         this.batchSize = fdrProperties.getProcessing().getBatchSize();
     }
@@ -65,8 +69,8 @@ public class FdrRowWriter {
      * @throws FdrPersistenceException with {@code MISSING_PARTITION} when the day would fall into
      *                                 the DEFAULT partition
      */
-    public FdrWriteSession openSession(FdrBlobFile file, FdrDayFence fence) {
-        return openSession(FdrWriteContext.of(Objects.requireNonNull(file, "file")), fence);
+    public FdrWriteSession openSession(FdrBlobFile file, FdrDayFence fence, String runId) {
+        return openSession(FdrWriteContext.of(Objects.requireNonNull(file, "file")), fence, runId);
     }
 
     /**
@@ -76,13 +80,14 @@ public class FdrRowWriter {
      *              esattamente la finestra per cui la chiusura esiste — due worker che scrivono la
      *              stessa giornata e la raddoppiano in silenzio, perche' l'INSERT e' fedele e non
      *              deduplica. Lo hanno legittimamente solo i test del livello di scrittura
-     * @see #openSession(FdrBlobFile, FdrDayFence)
+     * @param runId contesto diagnostico, che finisce nei log del registro anagrafico
+     * @see #openSession(FdrBlobFile, FdrDayFence, String)
      */
-    public FdrWriteSession openSession(FdrWriteContext context, FdrDayFence fence) {
+    public FdrWriteSession openSession(FdrWriteContext context, FdrDayFence fence, String runId) {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(fence, "fence");
         partitionGuard.requireExplicitPartition(context.dataset(), context.businessDay());
         return new FdrWriteSession(context, jdbcTemplate, transactionTemplate, schema, batchSize,
-                fence);
+                fence, anagraficaResolver, runId);
     }
 }

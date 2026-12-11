@@ -83,11 +83,8 @@ class FdrInsertStatementTest {
         assertThat(bound.get(6)).isEqualTo("3604220120371326480320003200IT");
         assertThat(bound.get(7)).isEqualTo(1);
         assertThat(bound.get(8)).isEqualTo(new BigDecimal("34.51"));
-        assertThat(bound.get(9)).isEqualTo("80001070673");
-        assertThat(bound.get(10)).isEqualTo("IFSPIT21");
-        assertThat(bound.get(11)).isEqualTo("14847241008");
-        assertThat(bound.get(12)).isEqualTo("50ea4624-ccbc-462a-96f3-5b2726f81ae3");
-        assertThat(bound.get(13)).isEqualTo("[\"2026-09-14T00:00:00.0000000Z\"]");
+        assertThat(bound.get(9)).isEqualTo("50ea4624-ccbc-462a-96f3-5b2726f81ae3");
+        assertThat(bound.get(10)).isEqualTo("[\"2026-09-14T00:00:00.0000000Z\"]");
     }
 
     /**
@@ -100,7 +97,7 @@ class FdrInsertStatementTest {
         Map<Integer, Object> bound = BoundValues.of(FdrFlussoInsert.INSTANCE,
                 withAllDates(flusso(), raw));
 
-        assertThat(bound.get(13)).isEqualTo(raw);
+        assertThat(bound.get(10)).isEqualTo(raw);
     }
 
     @Test
@@ -112,7 +109,7 @@ class FdrInsertStatementTest {
 
         assertThat(bound.get(1)).isEqualTo(Date.valueOf(DAY));
         assertThat(bound).containsEntry(2, null).containsEntry(7, null).containsEntry(8, null)
-                .containsEntry(13, null);
+                .containsEntry(10, null);
     }
 
     // ─── IUV ─────────────────────────────────────────────────────────────────────
@@ -130,11 +127,8 @@ class FdrInsertStatementTest {
         assertThat(bound.get(7)).isEqualTo(1);
         assertThat(bound.get(8)).isEqualTo("2026-09-14ABI08811-0024220051715769");
         assertThat(bound.get(9)).isEqualTo(LocalDateTime.of(2026, 9, 15, 1, 7, 35));
-        assertThat(bound.get(10)).isEqualTo("00242200517");
-        assertThat(bound.get(11)).isEqualTo("ABI08811");
-        assertThat(bound.get(12)).isEqualTo("04774801007");
-        assertThat(bound.get(13)).isEqualTo("3cfb679a-3bfb-4c2d-9f50-5908de56d1bf");
-        assertThat(bound.get(14)).isEqualTo(LocalDateTime.of(2026, 9, 15, 0, 17, 24, 341577000));
+        assertThat(bound.get(10)).isEqualTo("3cfb679a-3bfb-4c2d-9f50-5908de56d1bf");
+        assertThat(bound.get(11)).isEqualTo(LocalDateTime.of(2026, 9, 15, 0, 17, 24, 341577000));
     }
 
     /**
@@ -304,6 +298,93 @@ class FdrInsertStatementTest {
             assertThat(statement.sql("sert_ingestor"))
                     .as("la colonna la riempie il default della tabella, non lo statement")
                     .doesNotContain("INGESTED_AT");
+        }
+    }
+
+    // ─── Identificativi anagrafici ───────────────────────────────────────────────
+
+    /**
+     * I tre id finiscono nelle tre colonne nuove, in coda e nell'ordine dichiarato.
+     *
+     * <p>Le posizioni sono asserite esplicitamente perché un parametro fuori posto in un INSERT
+     * non fallisce: scrive il valore nella colonna sbagliata. Qui i tre tipi sono compatibili fra
+     * loro — tutti numerici — quindi uno scambio fra {@code PSP_ID} e {@code INTERMEDIARIO_PSP_ID}
+     * passerebbe il database senza un errore e produrrebbe riferimenti incrociati.
+     */
+    @Test
+    void gliIdAnagraficiVannoNelleTreColonneInCoda() throws SQLException {
+        Map<Integer, Object> flussi = BoundValues.of(FdrFlussoInsert.INSTANCE,
+                flusso().withAnagraficaIds(41_945, (short) 17, (short) 3));
+
+        assertThat(flussi.get(11)).isEqualTo(41_945);
+        assertThat(flussi.get(12)).isEqualTo((short) 17);
+        assertThat(flussi.get(13)).isEqualTo((short) 3);
+
+        Map<Integer, Object> iuv = BoundValues.of(FdrIuvInsert.INSTANCE,
+                iuv().withAnagraficaIds(41_945, (short) 17, (short) 3));
+
+        assertThat(iuv.get(12)).isEqualTo(41_945);
+        assertThat(iuv.get(13)).isEqualTo((short) 17);
+        assertThat(iuv.get(14)).isEqualTo((short) 3);
+    }
+
+    /**
+     * Un id non risolto va a {@code NULL}, mai a zero.
+     *
+     * <p>È la stessa trappola di {@code COD_ESITO}: uno {@code Short} nullo passato a
+     * {@code setShort} diventerebbe 0, e 0 è un id perfettamente valido — punterebbe a nessuna
+     * riga oggi, ma a una riga reale il giorno in cui una sequenza partisse da lì. {@code NULL} è
+     * l'unico valore che significa davvero "non risolto".
+     */
+    @Test
+    void unIdNonRisoltoVaANullENonAZero() throws SQLException {
+        Map<Integer, Object> flussi = BoundValues.of(FdrFlussoInsert.INSTANCE, flusso());
+
+        assertThat(flussi).containsKeys(11, 12, 13);
+        assertThat(flussi.get(11)).isNull();
+        assertThat(flussi.get(12)).isNull();
+        assertThat(flussi.get(13)).isNull();
+    }
+
+    /**
+     * Le tre colonne sono dichiarate nell'INSERT, e nessuna delle due SQL dichiara una FK.
+     *
+     * <p>L'assenza di vincolo non è una dimenticanza: il job anagrafico cancella fisicamente le PA
+     * assenti dalla master ADX, e una FK farebbe fallire quella {@code DELETE} — fermando il job
+     * per tutti — oppure, con {@code CASCADE}, cancellerebbe dato business FDR.
+     */
+    @Test
+    void lSqlDichiaraLeTreColonneAnagrafiche() {
+        for (FdrInsertStatement statement : List.of(FdrFlussoInsert.INSTANCE,
+                FdrIuvInsert.INSTANCE)) {
+            assertThat(statement.sql("sert_ingestor"))
+                    .contains("PA_EMITTENTE_ID")
+                    .contains("PSP_ID")
+                    .contains("INTERMEDIARIO_PSP_ID");
+        }
+    }
+
+    /**
+     * Il numero di parametri dichiarati e quello dei segnaposto restano in accordo.
+     *
+     * <p>Aggiungere una colonna e dimenticare un {@code ?} è l'errore naturale, e il database lo
+     * segnalerebbe solo al primo insert reale — cioè in ambiente, non qui.
+     */
+    @Test
+    void leColonneDichiarateCorrispondonoAiSegnaposto() {
+        for (FdrInsertStatement statement : List.of(FdrFlussoInsert.INSTANCE,
+                FdrIuvInsert.INSTANCE)) {
+            String sql = statement.sql("sert_ingestor");
+            String columns = sql.substring(sql.indexOf('(') + 1, sql.indexOf(") VALUES"));
+            String values = sql.substring(sql.indexOf("VALUES ("));
+
+            long dichiarate = columns.split(",").length;
+            long segnaposto = values.chars().filter(c -> c == '?').count();
+
+            assertThat(segnaposto)
+                    .as("in %s: ID viene dalla sequence, quindi i ? sono le colonne meno una",
+                            statement.dataset())
+                    .isEqualTo(dichiarate - 1);
         }
     }
 }

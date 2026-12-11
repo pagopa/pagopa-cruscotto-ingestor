@@ -1,5 +1,7 @@
 package it.pagopa.cruscotto.ingestion.fdr.persistence;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagLookup;
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagraficaResolver;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrBusinessRow;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFlussoRow;
 import it.pagopa.cruscotto.ingestion.fdr.storage.FdrDataset;
@@ -402,7 +404,8 @@ class FdrWriteSessionTest {
         givenDatabase();
         FdrWriteSession session = new FdrWriteSession(
                 new FdrWriteContext(FdrDataset.IUV_RENDICONTATI, DAY, "20260915/iuv-1.csv.gz"),
-                jdbcTemplate, transactionTemplate, "sert_ingestor", 10, FdrDayFence.NONE);
+                jdbcTemplate, transactionTemplate, "sert_ingestor", 10, FdrDayFence.NONE,
+                FdrAnagraficaResolver.NONE, "test-run");
 
         session.accept(List.of(FdrInsertStatementTest.iuv()));
 
@@ -550,7 +553,8 @@ class FdrWriteSessionTest {
         return new FdrWriteSession(
                 new FdrWriteContext(FdrDataset.FLUSSI_RENDICONTAZIONE, DAY,
                         "20260915/FLUSSI_RENDICONTAZIONE_20260915-1.csv.gz"),
-                jdbcTemplate, transactionTemplate, "sert_ingestor", batchSize, fence);
+                jdbcTemplate, transactionTemplate, "sert_ingestor", batchSize, fence,
+                FdrAnagraficaResolver.NONE, "test-run");
     }
 
     // ─── Chiusura transazionale ──────────────────────────────────────────────────
@@ -641,5 +645,162 @@ class FdrWriteSessionTest {
         return new FdrFlussoRow(DAY, LocalDateTime.parse("2026-09-15T08:38:01"), idFlusso,
                 LocalDateTime.parse("2026-09-14T22:00:00"), null, causale, 1,
                 new BigDecimal("34.51"), "80001070673", "PSP", "INT", "u-" + idFlusso, "[]");
+    }
+
+    // ─── Identificativi anagrafici ───────────────────────────────────────────────
+
+    private static final int CAUSALE_PARAMETER = 6;
+    private static final int NUM_PAGAMENTI_PARAMETER = 7;
+    private static final int PA_EMITTENTE_ID_PARAMETER = 11;
+    private static final int PSP_ID_PARAMETER = 12;
+    private static final int INTERMEDIARIO_PSP_ID_PARAMETER = 13;
+
+    /**
+     * La risoluzione avviene una volta per batch, e gli id arrivano fino ai parametri JDBC.
+     *
+     * <p>Una sola chiamata al risolutore per batch, non una per riga: è lì che sta il margine fra
+     * decine di interrogazioni e milioni. Che gli id arrivino davvero in colonna è la seconda metà
+     * dell'asserzione — una risoluzione corretta i cui risultati non raggiungessero il binding
+     * costerebbe tutto il lavoro e non ne porterebbe nessuno.
+     */
+    @Test
+    void laRisoluzioneAvvieneUnaVoltaPerBatchEGliIdArrivanoAlBinding() {
+        AtomicInteger chiamate = new AtomicInteger();
+        List<java.util.Map<Integer, Object>> bound = new ArrayList<>();
+        FdrAnagraficaResolver resolver = (batch, runId) -> {
+            chiamate.incrementAndGet();
+            return new FdrAnagLookup(java.util.Map.of("80001070673", 41_945),
+                    java.util.Map.of("PSP", (short) 17),
+                    java.util.Map.of("INT", (short) 3), 0L);
+        };
+
+        sessionWith(resolver, 100, bound).accept(rows(10));
+
+        assertThat(chiamate.get())
+                .as("dieci righe, un batch, una risoluzione")
+                .isEqualTo(1);
+        assertThat(bound).hasSize(10).allSatisfy(row -> {
+            assertThat(row.get(PA_EMITTENTE_ID_PARAMETER)).isEqualTo(41_945);
+            assertThat(row.get(PSP_ID_PARAMETER)).isEqualTo((short) 17);
+            assertThat(row.get(INTERMEDIARIO_PSP_ID_PARAMETER)).isEqualTo((short) 3);
+        });
+    }
+
+    /**
+     * Gli id sopravvivono all'accorciamento della causale.
+     *
+     * <p>Le due trasformazioni abitano lo stesso metodo e una ricostruisce la riga da zero: su
+     * circa una riga su cinque — la quota misurata di causali oltre i 30 caratteri — l'ordine
+     * sbagliato azzererebbe i riferimenti appena risolti, e solo su quelle righe. Un difetto
+     * parziale di questo tipo è più difficile da vedere di uno totale.
+     */
+    @Test
+    void gliIdSopravvivonoAllAccorciamentoDellaCausale() {
+        List<java.util.Map<Integer, Object>> bound = new ArrayList<>();
+        FdrAnagraficaResolver resolver = (batch, runId) -> new FdrAnagLookup(
+                java.util.Map.of("80001070673", 41_945), java.util.Map.of("PSP", (short) 17),
+                java.util.Map.of("INT", (short) 3), 0L);
+
+        sessionWith(resolver, 100, bound).accept(List.of(flusso("R1", "x".repeat(35))));
+
+        assertThat(bound).singleElement().satisfies(row -> {
+            assertThat((String) row.get(CAUSALE_PARAMETER)).hasSize(30);
+            assertThat(row.get(PA_EMITTENTE_ID_PARAMETER))
+                    .as("la causale e' stata accorciata, i riferimenti no")
+                    .isEqualTo(41_945);
+            assertThat(row.get(PSP_ID_PARAMETER)).isEqualTo((short) 17);
+        });
+    }
+
+    /**
+     * Due righe identiche restano due righe, {@code UNIQUE_ID} compreso.
+     *
+     * <p>Nei dati reali ci sono 27 {@code UNIQUE_ID} duplicati, identici su ogni colonna e tutti
+     * nella stessa giornata: sono duplicazioni della sorgente, e il modulo le conserva per scelta
+     * — niente {@code DISTINCT}, niente {@code ON CONFLICT}, nessuna UNIQUE di business. La
+     * risoluzione anagrafica non cambia questo: deduplica i <em>codici</em> da interrogare, mai le
+     * righe da scrivere.
+     */
+    @Test
+    void dueRigheIdenticheRestanoDueRighe() {
+        givenDatabase();
+        FdrFlussoRow riga = flusso("R1", "causale");
+        FdrWriteSession session = session(100);
+
+        session.accept(List.of(riga, riga));
+        FdrWriteResult result = session.complete();
+
+        assertThat(result.rowsReceived()).isEqualTo(2);
+        assertThat(result.rowsInserted()).isEqualTo(2);
+        assertThat(insertedRows())
+                .as("stesso ID_FLUSSO due volte: due righe, non una")
+                .containsExactly("R1", "R1");
+    }
+
+    /**
+     * Una risoluzione non riuscita lascia gli id nulli e <strong>scrive comunque</strong> le righe.
+     *
+     * <p>Il risolutore non solleva per contratto; qui si verifica l'altra metà, che è quella che
+     * conta. In FDR rileggere significa riscrivere, quindi una giornata resa ritentabile da un
+     * problema di anagrafica raddoppierebbe le righe già committate senza che alcun contatore lo
+     * segnali — X ed N tornerebbero comunque a combaciare.
+     */
+    @Test
+    void unaRisoluzioneNonRiuscitaLasciaGliIdNulliMaScriveLeRighe() {
+        List<java.util.Map<Integer, Object>> bound = new ArrayList<>();
+        FdrAnagraficaResolver resolver = (batch, runId) ->
+                new FdrAnagLookup(java.util.Map.of(), java.util.Map.of(), java.util.Map.of(), 3L);
+
+        FdrWriteSession session = sessionWith(resolver, 100, bound);
+        session.accept(rows(5));
+        FdrWriteResult result = session.complete();
+
+        assertThat(result.rowsInserted()).isEqualTo(5);
+        assertThat(bound).hasSize(5).allSatisfy(row -> {
+            assertThat(row.get(PA_EMITTENTE_ID_PARAMETER)).isNull();
+            assertThat(row.get(PSP_ID_PARAMETER)).isNull();
+        });
+    }
+
+    /**
+     * {@code NUM_PAGAMENTI} resta quello dichiarato dal flusso.
+     *
+     * <p>Non viene ricalcolato contando le righe IUV, e non deve esserlo: i due dataset si
+     * elaborano separatamente e un flusso può essere scritto quando i suoi IUV non sono ancora
+     * arrivati. Contare le righe darebbe un numero che cambia durante l'ingestione.
+     */
+    @Test
+    void numPagamentiRestaIlValoreDichiaratoDalSorgente() {
+        List<java.util.Map<Integer, Object>> bound = new ArrayList<>();
+
+        sessionWith(FdrAnagraficaResolver.NONE, 100, bound)
+                .accept(List.of(flusso("R1", "causale")));
+
+        assertThat(bound).singleElement()
+                .satisfies(row -> assertThat(row.get(NUM_PAGAMENTI_PARAMETER)).isEqualTo(1));
+    }
+
+    /**
+     * Una sessione che cattura i parametri effettivamente bindati.
+     *
+     * <p>Si guarda il binding e non la riga preparata perché è il binding ciò che il database
+     * riceve: un id risolto correttamente ma legato alla posizione sbagliata finirebbe in
+     * un'altra colonna, e i tre tipi sono tutti numerici, quindi nessun errore lo direbbe.
+     */
+    private FdrWriteSession sessionWith(FdrAnagraficaResolver resolver, int batchSize,
+                                        List<java.util.Map<Integer, Object>> bound) {
+        when(jdbcTemplate.batchUpdate(anyString(), any(BatchPreparedStatementSetter.class)))
+                .thenAnswer(invocation -> {
+                    BatchPreparedStatementSetter setter = invocation.getArgument(1);
+                    for (int i = 0; i < setter.getBatchSize(); i++) {
+                        bound.add(BoundValues.of(setter, i));
+                    }
+                    return new int[setter.getBatchSize()];
+                });
+        return new FdrWriteSession(
+                new FdrWriteContext(FdrDataset.FLUSSI_RENDICONTAZIONE, DAY,
+                        "20260915/FLUSSI_RENDICONTAZIONE_20260915-1.csv.gz"),
+                jdbcTemplate, transactionTemplate, "sert_ingestor", batchSize, FdrDayFence.NONE,
+                resolver, "test-run");
     }
 }

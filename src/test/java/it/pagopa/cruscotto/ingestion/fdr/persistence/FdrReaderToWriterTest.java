@@ -1,5 +1,6 @@
 package it.pagopa.cruscotto.ingestion.fdr.persistence;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagraficaResolver;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReadResult;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReader;
@@ -101,7 +102,7 @@ class FdrReaderToWriterTest {
         assertThat(parameters.get(2))
                 .isEqualTo(LocalDateTime.of(2026, 9, 15, 8, 38, 1, 761630000));
         assertThat(parameters.get(8)).isEqualTo(new BigDecimal("34.51"));
-        assertThat(parameters.get(13)).isEqualTo("[\"2026-09-14T00:00:00.0000000Z\"]");
+        assertThat(parameters.get(10)).isEqualTo("[\"2026-09-14T00:00:00.0000000Z\"]");
     }
 
     /**
@@ -151,7 +152,7 @@ class FdrReaderToWriterTest {
         assertThat(written.rowsInserted()).isEqualTo(1);
         assertThat(bound.get(0).get(2)).isEqualTo("00000000002043975");
         assertThat(bound.get(0).get(5)).isEqualTo(0);
-        assertThat(bound.get(0).get(14))
+        assertThat(bound.get(0).get(11))
                 .isEqualTo(LocalDateTime.of(2026, 9, 15, 0, 17, 24, 341577000));
     }
 
@@ -210,7 +211,7 @@ class FdrReaderToWriterTest {
     private FdrWriteSession session(FdrDataset dataset) {
         TransactionTemplate template = new TransactionTemplate(transactionManager);
         return new FdrWriteSession(FdrWriteContext.of(file(dataset)), jdbcTemplate, template,
-                "sert_ingestor", 1000, FdrDayFence.NONE);
+                "sert_ingestor", 1000, FdrDayFence.NONE, FdrAnagraficaResolver.NONE, "test-run");
     }
 
     private static FdrBlobFile file(FdrDataset dataset) {

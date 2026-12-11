@@ -75,6 +75,19 @@ interface FdrInsertStatement {
         ps.setObject(index, value, Types.INTEGER);
     }
 
+    /**
+     * A {@code SMALLINT} column — the two anagrafica ids that are not the PA one.
+     *
+     * <p>Separate from {@link #setInteger} so the declared type matches the column. The value is a
+     * boxed {@link Short} and the narrowing was already decided, and range-checked, by the
+     * resolver: nothing here casts. A {@code null} means "no id", which is a legitimate and
+     * expected state — the column is nullable precisely so that an unresolvable code cannot make
+     * the business row fail to be written.
+     */
+    static void setSmallInt(PreparedStatement ps, int index, Short value) throws SQLException {
+        ps.setObject(index, value, Types.SMALLINT);
+    }
+
     static void setDecimal(PreparedStatement ps, int index, BigDecimal value) throws SQLException {
         ps.setBigDecimal(index, value);
     }

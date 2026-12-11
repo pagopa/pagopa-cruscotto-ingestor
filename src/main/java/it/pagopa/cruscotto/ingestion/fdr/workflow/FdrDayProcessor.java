@@ -1,8 +1,10 @@
 package it.pagopa.cruscotto.ingestion.fdr.workflow;
 
+import it.pagopa.cruscotto.ingestion.fdr.anagrafica.FdrAnagType;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReadResult;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReader;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrRowMapper;
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrAnagUnresolvedSummary;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrRowWriter;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrLeaseLostException;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrWriteResult;
@@ -347,7 +349,7 @@ public class FdrDayProcessor {
         // chiuderlo quando l'apertura della sessione fallisce lascerebbe appesa una connessione
         // HTTP per ogni file.
         try (InputStream content = contentReader.open(file)) {
-            session = rowWriter.openSession(file, guard);
+            session = rowWriter.openSession(file, guard, runId);
             FdrWriteSession active = session;
             read = fileReader.read(content, file, FdrRowMapper.forDataset(dataset),
                     batch -> {
@@ -481,6 +483,49 @@ public class FdrDayProcessor {
                     FdrEventType.ROWS_DISCARDED, FdrEventType.WARNING, "ROWS_DISCARDED",
                     "Rows that did not reach the database", discardDetail(read, written), now);
         }
+
+        // Un evento per file e per tentativo, e solo se qualcosa e' rimasto irrisolto. Il caso
+        // normale e' nessun evento, anche su un file pieno di codici che il registro non aveva mai
+        // visto: quelli vengono registrati e risolti.
+        FdrAnagUnresolvedSummary anag = written.anagUnresolved();
+        if (!anag.isEmpty()) {
+            recordQuietly(batchId, statusId, businessDay, dataset, file.blobName(),
+                    FdrEventType.ANAGRAFICA_RESOLUTION_FAILED, FdrEventType.WARNING,
+                    "ANAG_UNRESOLVED", "FDR anagrafica codes left unresolved",
+                    anagUnresolvedDetail(anag), now);
+        }
+    }
+
+    /**
+     * Il dettaglio dell'evento anagrafico: conteggi per tipo, righe impattate, campione limitato.
+     *
+     * <p>Per ogni tipo si riportano <strong>due</strong> numeri, e non e' ridondanza: i codici
+     * distinti dicono quanto e' largo il problema, le righe quanto e' profondo. Tre codici
+     * irrisolti possono valere una riga o un milione, e con un numero solo non si distingue
+     * un'anomalia marginale da una giornata inservibile.
+     *
+     * <p>{@code rows} e' il totale delle righe impattate su almeno un tipo, contate una volta
+     * sola: non e' la somma per tipo, che conterebbe due volte una riga a cui mancano due id.
+     *
+     * <p>Il campione resta limitato da chi lo produce — dieci codici — quindi questa stringa non
+     * cresce con la dimensione del file e non puo' sfondare i 4.000 caratteri della colonna.
+     */
+    private static String anagUnresolvedDetail(FdrAnagUnresolvedSummary anag) {
+        StringBuilder detail = new StringBuilder();
+        for (FdrAnagType type : FdrAnagType.values()) {
+            detail.append(type.name().toLowerCase(java.util.Locale.ROOT))
+                    .append("_codes=").append(anag.codesOf(type))
+                    .append(" ").append(type.name().toLowerCase(java.util.Locale.ROOT))
+                    .append("_rows=").append(anag.rowsOf(type)).append(' ');
+        }
+        detail.append("rows=").append(anag.impactedRows());
+        if (anag.codesTruncated()) {
+            detail.append(" codes_truncated=true");
+        }
+        if (!anag.sample().isEmpty()) {
+            detail.append(" sample=").append(String.join(",", anag.sample()));
+        }
+        return detail.toString();
     }
 
     /**
