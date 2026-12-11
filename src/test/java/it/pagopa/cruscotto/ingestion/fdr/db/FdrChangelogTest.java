@@ -157,6 +157,10 @@ class FdrChangelogTest {
         return xml.replaceAll("(?s)<!--.*?-->", " ");
     }
 
+    private static String stripRollbacks(String xml) {
+        return xml.replaceAll("(?s)<rollback>.*?</rollback>", " ");
+    }
+
     // ─── Versioning: FDR appartiene alla catena 2.3.x ────────────────────────────
 
     /**
@@ -329,7 +333,10 @@ class FdrChangelogTest {
     void nessunOggettoFdrVieneCreatoDueVolteNellaCatena() {
         List<String> created = new ArrayList<>();
         for (String name : fdrChangelogNames()) {
-            String ddl = stripComments(read("2.3.0.fdr/" + name));
+            // I <rollback> si escludono: ricreare un oggetto che si e' appena tolto e' esattamente
+            // cio' che un rollback deve fare, e contarlo come seconda creazione renderebbe
+            // impossibile scrivere un changeSet reversibile.
+            String ddl = stripRollbacks(stripComments(read("2.3.0.fdr/" + name)));
 
             Matcher tables = Pattern.compile(
                             "CREATE TABLE \\$\\{schema_name\\}\\.([A-Za-z0-9_]+)").matcher(ddl);
@@ -2029,5 +2036,235 @@ class FdrChangelogTest {
                     .as("%s non deve cancellare per intervallo di id", ambiente)
                     .doesNotContain("BETWEEN " + PRIMO_ID);
         }
+    }
+
+    // ─── 10: identificativi anagrafici sulle business ────────────────────────────
+
+    private static final String ANAG_IDS = "2.3.0.fdr/10_fdr_business_anag_ids.xml";
+
+    private static String anagIds() {
+        return read(ANAG_IDS);
+    }
+
+    /** Il master deve includerlo, altrimenti il changeSet esiste e non viene mai applicato. */
+    @Test
+    void ilMasterIncludeIlChangeSetDegliIdAnagrafici() {
+        assertThat(read(MASTER))
+                .as("un changeSet non incluso e' un file morto")
+                .contains(ANAG_IDS);
+    }
+
+    /**
+     * Le tre colonne nascono su <strong>entrambe</strong> le business.
+     *
+     * <p>I codici sono denormalizzati sulle due tabelle per decisione confermata, quindi gli id che
+     * li accompagnano devono esserlo allo stesso modo. Una sola delle due renderebbe
+     * {@code FDR_IUV_RENDICONTATI} dipendente da un join sul flusso per sapere di che ente si
+     * tratta — esattamente ciò che la denormalizzazione esiste per evitare.
+     */
+    @Test
+    void leTreColonneNasconoSuEntrambeLeBusiness() {
+        String body = withoutXmlComments(anagIds());
+
+        for (String colonna : List.of("PA_EMITTENTE_ID", "PSP_ID", "INTERMEDIARIO_PSP_ID")) {
+            assertThat(countOf(body, "name=\"" + colonna + "\""))
+                    .as("%s va aggiunta a FLUSSI e a IUV", colonna)
+                    .isEqualTo(2);
+        }
+        assertThat(countOf(body, "tableName=\"FDR_FLUSSI_RENDICONTAZIONE\"")).isPositive();
+        assertThat(countOf(body, "tableName=\"FDR_IUV_RENDICONTATI\"")).isPositive();
+    }
+
+    /**
+     * I tipi seguono le chiavi primarie referenziate, senza arrotondare per eccesso.
+     *
+     * <p>{@code ANAG_PA_EMITTENTE.ID} è {@code INTEGER} — allargato da {@code SMALLINT} dalla
+     * migration 36 perché aveva sfondato — mentre {@code ANAG_PSP.ID} e
+     * {@code ANAG_INTERMEDIARIO_PSP.ID} sono {@code SMALLINT}. Dichiarare tutto {@code BIGINT}
+     * "per sicurezza" nasconderebbe il tetto invece di rispettarlo, e il controllo di range nel
+     * resolver non avrebbe più un riferimento a cui corrispondere.
+     */
+    @Test
+    void iTipiSeguonoLeChiaviPrimarieReferenziate() {
+        String body = withoutXmlComments(anagIds());
+
+        assertThat(body).containsPattern(
+                "name=\"PA_EMITTENTE_ID\"\\s+type=\"INTEGER\"");
+        assertThat(body).containsPattern("name=\"PSP_ID\"\\s+type=\"SMALLINT\"");
+        assertThat(body).containsPattern(
+                "name=\"INTERMEDIARIO_PSP_ID\"\\s+type=\"SMALLINT\"");
+    }
+
+    /**
+     * Le colonne sono nullable, e non è una concessione.
+     *
+     * <p>Un codice che non si riesce a risolvere non deve far fallire la scrittura della riga
+     * business: con {@code NOT NULL} un guasto del registro — non un dato sporco, un guasto —
+     * farebbe esplodere l'INSERT e la riga del cliente andrebbe persa. È lo stesso principio di
+     * fedeltà al sorgente per cui le business non hanno vincoli di business.
+     */
+    @Test
+    void leColonneSonoNullabili() {
+        assertThat(withoutXmlComments(anagIds()))
+                .as("un id non risolvibile non deve poter far perdere la riga")
+                .doesNotContain("nullable=\"false\"");
+    }
+
+    /**
+     * Nessuna foreign key verso le anagrafiche, ed è una scelta forzata dai fatti.
+     *
+     * <p>Il job {@code ANAG_DESCRIPTION_REFRESH} cancella fisicamente le PA assenti dalla master
+     * ADX, e la decisione del cliente è di lasciarlo attivo. Un vincolo avrebbe tre esiti, tutti
+     * inaccettabili: {@code RESTRICT} farebbe fallire quella {@code DELETE} fermando il job per
+     * tutti, {@code CASCADE} cancellerebbe dato business FDR, {@code SET NULL} equivale al
+     * riferimento applicativo pagando in più il costo del vincolo su 1.462 partizioni.
+     */
+    @Test
+    void nessunaForeignKeyVersoLeAnagrafiche() {
+        String body = withoutXmlComments(anagIds());
+
+        assertThat(body)
+                .doesNotContain("addForeignKeyConstraint")
+                .doesNotContain("REFERENCES")
+                .doesNotContain("foreignKeyName");
+    }
+
+    /** Il rollback toglie tutte e sei le colonne: sono derivate, quindi non si perde nulla. */
+    @Test
+    void ilRollbackTogliTutteESeiLeColonne() {
+        String body = withoutXmlComments(anagIds());
+        int rollback = body.indexOf("<rollback>");
+        assertThat(rollback).as("il changeSet deve essere reversibile").isGreaterThan(0);
+
+        assertThat(countOf(body.substring(rollback), "<dropColumn"))
+                .as("tre colonne per due tabelle")
+                .isEqualTo(6);
+    }
+
+    /**
+     * I changeSet già applicati non nominano le colonne nuove.
+     *
+     * <p>Toccarne uno ne cambierebbe il checksum, e su dev i changeSet 01-09 risultano applicati
+     * dal 27 novembre: la migration si fermerebbe prima di arrivare al 10.
+     */
+    @Test
+    void iChangeSetGiaApplicatiNonVengonoToccati() {
+        for (String applicato : List.of("2.3.0.fdr/01_fdr_business_schema.xml",
+                "2.3.0.fdr/04_fdr_business_string_lengths.xml",
+                "2.3.0.fdr/09_fdr_business_ingested_at.xml")) {
+            assertThat(read(applicato))
+                    .as("%s e' gia' applicato: toccarlo ne cambierebbe il checksum", applicato)
+                    .doesNotContain("PA_EMITTENTE_ID")
+                    .doesNotContain("INTERMEDIARIO_PSP_ID");
+        }
+    }
+
+    // ─── 11: via i codici sorgente, modello finale a soli id ─────────────────────
+
+    private static final String DROP_CODES = "2.3.0.fdr/11_fdr_business_drop_source_codes.xml";
+
+    private static String dropCodes() {
+        return read(DROP_CODES);
+    }
+
+    @Test
+    void ilMasterIncludeIlChangeSetCheToglieICodici() {
+        assertThat(read(MASTER)).contains(DROP_CODES);
+    }
+
+    /** Tutte e sei le colonne, da entrambe le business: lasciarne una renderebbe il modello misto. */
+    @Test
+    void toglieTutteESeiLeColonneSorgente() {
+        String body = withoutXmlComments(dropCodes());
+        String forward = body.substring(0, body.indexOf("<rollback>"));
+
+        assertThat(countOf(forward, "<dropColumn")).isEqualTo(6);
+        for (String colonna : List.of("ID_DOMINIO", "PSP", "INT_PSP")) {
+            assertThat(countOf(forward, "columnName=\"" + colonna + "\""))
+                    .as("%s va tolta da FLUSSI e da IUV", colonna)
+                    .isEqualTo(2);
+        }
+    }
+
+    /**
+     * Il DROP e' protetto da precondizioni che pretendono le business VUOTE.
+     *
+     * <p>E' l'unico changeSet distruttivo del modulo. Applicarlo su una tabella popolata non
+     * fallirebbe: toglierebbe i codici in silenzio, i conteggi tornerebbero, e mesi dopo qualcuno
+     * scoprirebbe che un {@code ID_DOMINIO} non e' piu' ricostruibile dal database.
+     *
+     * <p>{@code HALT} e non {@code MARK_RAN}: una migration che si ferma si vede e si corregge,
+     * un changeSet marcato applicato senza aver fatto nulla lascia lo schema a meta' e lo scopre
+     * il backend.
+     */
+    @Test
+    void ilDropEProtettoDaPrecondizioniSulleTabelleVuote() {
+        String body = dropCodes();
+
+        assertThat(body)
+                .contains("onFail=\"HALT\"")
+                .contains("<sqlCheck expectedResult=\"0\">")
+                .contains("<columnExists")
+                .contains("PA_EMITTENTE_ID");
+        assertThat(countOf(body, "<sqlCheck expectedResult=\"0\">"))
+                .as("una verifica di tabella vuota per ciascuna business")
+                .isEqualTo(2);
+        // Senza commenti: il commento in testa cita MARK_RAN per spiegare perche' NON si usa, ed
+        // e' una spiegazione che deve restare leggibile.
+        assertThat(withoutXmlComments(body))
+                .as("una precondizione che marca ed esce lascerebbe lo schema a meta'")
+                .doesNotContain("MARK_RAN");
+    }
+
+    /**
+     * L'indice su {@code (IUV, ID_DOMINIO)} viene sostituito, non soltanto perso.
+     *
+     * <p>PostgreSQL cancella da se' gli indici che referenziano una colonna eliminata: senza un
+     * intervento esplicito la ricerca «IUV + ID_DOMINIO» del requisito resterebbe senza indice
+     * <em>in silenzio</em>. Il sostituto si crea <strong>prima</strong> del DROP, cosi' fra i due
+     * passi l'accesso resta servito.
+     */
+    @Test
+    void lIndiceSuIuvEDominioVieneSostituitoPrimaDelDrop() {
+        String body = withoutXmlComments(dropCodes());
+        String forward = body.substring(0, body.indexOf("<rollback>"));
+
+        int creazione = forward.indexOf("IDX_FDR_IUV_IUV_PA_EMITTENTE");
+        int primoDrop = forward.indexOf("<dropColumn");
+
+        assertThat(creazione).as("il sostituto deve esistere").isGreaterThan(0);
+        assertThat(creazione)
+                .as("creare dopo il DROP lascerebbe una finestra senza indice")
+                .isLessThan(primoDrop);
+        assertThat(forward).contains("<column name=\"PA_EMITTENTE_ID\"/>");
+    }
+
+    /**
+     * Il rollback e' dichiarato per quello che e': strutturale, non semantico.
+     *
+     * <p>Ricrea le colonne ma non i valori — dopo un {@code DROP COLUMN} quelli non esistono piu'
+     * da nessuna parte. Scriverlo nel changeSet non e' pedanteria: chi legge un rollback
+     * dichiarato tende a fidarsi che sia completo, ed e' esattamente l'errore che qui costerebbe i
+     * codici sorgente di una giornata.
+     */
+    @Test
+    void ilRollbackDichiaraDiNonRipristinareIValori() {
+        String body = dropCodes();
+        String rollback = body.substring(body.indexOf("<rollback>"));
+
+        assertThat(countOf(rollback, "<addColumn")).isEqualTo(2);
+        assertThat(rollback).contains("IDX_FDR_IUV_IUV_DOMINIO");
+        assertThat(body)
+                .as("l'avvertimento deve stare nel file, non solo nella testa di chi l'ha scritto")
+                .contains("ROLLBACK STRUTTURALE != RIPRISTINO SEMANTICO");
+        assertThat(body).doesNotContain("CASCADE");
+    }
+
+    /** Nessuna FK verso le anagrafiche, nemmeno adesso che i codici non ci sono piu'. */
+    @Test
+    void nemmenoIlModelloFinaleIntroduceForeignKey() {
+        assertThat(withoutXmlComments(dropCodes()))
+                .doesNotContain("addForeignKeyConstraint")
+                .doesNotContain("foreignKeyName");
     }
 }

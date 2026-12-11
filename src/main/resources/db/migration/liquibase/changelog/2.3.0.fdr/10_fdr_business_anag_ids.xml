@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="
+      http://www.liquibase.org/xml/ns/dbchangelog
+      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <property name="schema_name" value="sert_ingestor"/>
+
+    <!--
+      I tre identificativi tecnici delle anagrafiche SERT, accanto ai codici sorgente.
+
+      ACCANTO, NON AL POSTO. Le colonne ID_DOMINIO, PSP e INT_PSP restano, e questo changeSet non
+      le tocca. Toglierle e' un'operazione distinta, irreversibile sui dati, e che oggi non si puo'
+      fare: misurato su dev il 2026-12-10, solo il 2,7% delle righe esistenti ha un ID_DOMINIO
+      risolvibile nel registro - 1.004.955 righe su 1.032.517 non lo hanno - perche' il registro
+      delle PA viene svuotato e ricostruito ogni ora dal ramo di riconciliazione, che contro una
+      master ADX vuota considera assente qualunque codice. Un DROP a valle di un backfill cosi'
+      lascerebbe un id che non risolve e nessun codice da leggere.
+
+      PERCHE' NULLABLE, E NON E' UNA CONCESSIONE. Un codice che non si riesce a risolvere non deve
+      far fallire la scrittura della riga business: e' il principio di fedelta' al sorgente del
+      modulo. Con NOT NULL un guasto del registro - non un dato sporco, un guasto - farebbe
+      esplodere l'INSERT e la riga del cliente andrebbe persa.
+
+      Da qui una distinzione che chi legge queste colonne deve tenere:
+
+        id NULL                      il file non portava il codice, oppure la risoluzione non e'
+                                     riuscita. Non significa "codice sconosciuto": un codice
+                                     sconosciuto viene REGISTRATO e risolto;
+        id valorizzato, DESCRIPTION  risolto correttamente, descrizione non ancora recuperata dal
+        nulla in ANAG_*              job ANAG_DESCRIPTION_REFRESH. Oggi su dev e' il 100% dei casi,
+                                     perche' le quattro master ADX sono vuote;
+        id valorizzato che non       il record anagrafico e' stato cancellato dopo la scrittura.
+        risolve piu'                 Vedi sotto.
+
+      NESSUNA FOREIGN KEY FISICA, ed e' una scelta forzata dai fatti, non una preferenza. Il job
+      ANAG_DESCRIPTION_REFRESH cancella fisicamente le PA assenti dalla master ADX, e la decisione
+      del cliente e' di lasciarlo attivo. Una FK avrebbe tre esiti, tutti inaccettabili:
+      RESTRICT farebbe fallire quella DELETE e fermerebbe il job per tutti; CASCADE cancellerebbe
+      righe business FDR; SET NULL equivale a questo riferimento applicativo, pagando in piu' il
+      costo del vincolo su 731 partizioni per tabella e su tutte quelle future.
+
+      IL RIFERIMENTO PUO' DIVENTARE ORFANO, MAI SBAGLIATO. E' la proprieta' che rende sopportabile
+      la scelta sopra: le sequenze delle anagrafiche avanzano in modo monotono e un id cancellato
+      non viene mai riassegnato a un altro codice. Quindi un id che non risolve e' riconoscibile
+      come tale, e non c'e' modo che mostri la ragione sociale di un ente diverso - che in questa
+      materia sarebbe il difetto peggiore, perche' silenzioso.
+
+      TIPI ALLINEATI ALLE PK REFERENZIATE: ANAG_PA_EMITTENTE.ID e' INTEGER (allargato da SMALLINT
+      dalla migration 36, perche' aveva sfondato), ANAG_PSP.ID e ANAG_INTERMEDIARIO_PSP.ID sono
+      SMALLINT. Il restringimento da long e' controllato nel resolver e mai eseguito con un cast.
+
+      COSTO: ADD COLUMN nullable senza default e' metadata-only anche su tabella partizionata, e si
+      applica alle 1.462 partizioni senza riscriverne nessuna. Otto byte per riga quando le tre
+      colonne sono valorizzate.
+    -->
+    <changeSet id="2.3.0-fdr-10-business-anag-ids" author="system" context="ddl">
+
+        <addColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE">
+            <column name="PA_EMITTENTE_ID" type="INTEGER"/>
+            <column name="PSP_ID" type="SMALLINT"/>
+            <column name="INTERMEDIARIO_PSP_ID" type="SMALLINT"/>
+        </addColumn>
+
+        <addColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI">
+            <column name="PA_EMITTENTE_ID" type="INTEGER"/>
+            <column name="PSP_ID" type="SMALLINT"/>
+            <column name="INTERMEDIARIO_PSP_ID" type="SMALLINT"/>
+        </addColumn>
+
+        <!-- Il rollback e' pulito, e per una ragione precisa: queste colonne sono DERIVATE. Il
+             codice sorgente resta nelle sue colonne, quindi togliere gli id non perde nulla che non
+             si possa ricalcolare. E' l'opposto del changeSet che un giorno togliesse i codici, il
+             cui rollback potrebbe ricreare le colonne ma non i valori. -->
+        <rollback>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                        columnName="PA_EMITTENTE_ID"/>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                        columnName="PSP_ID"/>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                        columnName="INTERMEDIARIO_PSP_ID"/>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                        columnName="PA_EMITTENTE_ID"/>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                        columnName="PSP_ID"/>
+            <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                        columnName="INTERMEDIARIO_PSP_ID"/>
+        </rollback>
+    </changeSet>
+
+</databaseChangeLog>

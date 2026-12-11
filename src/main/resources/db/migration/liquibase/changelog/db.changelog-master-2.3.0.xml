@@ -59,6 +59,18 @@
          non viene dal file, e l'unica con il fuso. -->
     <include file="2.3.0.fdr/09_fdr_business_ingested_at.xml" relativeToChangelogFile="true"/>
 
+    <!-- I tre identificativi tecnici delle anagrafiche SERT, ACCANTO ai codici sorgente e non al
+         loro posto: nessuna FK fisica, perche' il job anagrafico cancella fisicamente le PA
+         assenti dalla master ADX e un vincolo bloccherebbe quella cancellazione o cancellerebbe
+         dato business. Vedi il commento in testa al changeSet. -->
+    <include file="2.3.0.fdr/10_fdr_business_anag_ids.xml" relativeToChangelogFile="true"/>
+
+    <!-- Modello finale: via i codici sorgente, restano i soli identificativi tecnici. E' l'unico
+         changeSet distruttivo del modulo e il suo rollback NON ripristina i valori: e' protetto da
+         precondizioni che pretendono il 10 applicato e le due business vuote, perche' applicarlo
+         su righe esistenti perderebbe i codici senza che nulla lo segnali. -->
+    <include file="2.3.0.fdr/11_fdr_business_drop_source_codes.xml" relativeToChangelogFile="true"/>
+
     <!-- Autorizzazioni delle API FDR: non servono all'Ingestor, che non espone endpoint FDR, ma al
          backend, che su quelle righe decide chi puo' chiamare cosa.
 
