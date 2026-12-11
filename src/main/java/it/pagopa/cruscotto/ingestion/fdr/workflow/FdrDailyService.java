@@ -121,18 +121,23 @@ public class FdrDailyService {
             // prodotto nulla.
             FdrDayInconsistency.settle(eventRepository, statusRepository, batchId, businessDay, e,
                     now);
-            batchRepository.complete(batchId, FdrProcessingStatus.FAILED, now);
+            batchRepository.complete(batchId, FdrProcessingStatus.FAILED, clock.instant());
             return Optional.empty();
         }
         if (lease == null) {
-            batchRepository.complete(batchId, FdrProcessingStatus.COMPLETED, now);
+            batchRepository.complete(batchId, FdrProcessingStatus.COMPLETED, clock.instant());
             logSkip(businessDay, existing == null ? FdrProcessingStatus.PROCESSING : existing);
             return Optional.empty();
         }
 
         try {
             FdrDayResult result = dayProcessor.process(lease, FdrDayScope.RESUME);
-            batchRepository.complete(batchId, result.status(), now);
+            // Orologio riletto e non il now di inizio metodo: process() e' l'intera giornata, che
+            // su dev e' arrivata a durare piu' di due ore. Qui il valore catturato avrebbe
+            // scritto nel batch un COMPLETED_AT precedente alla fine del lavoro che riassume.
+            // La regola vale per tutti e quattro i rami: il timestamp di chiusura si legge quando
+            // la chiusura si scrive.
+            batchRepository.complete(batchId, result.status(), clock.instant());
             return Optional.of(result);
         } catch (FdrLeaseLostException e) {
             // Un altro worker ha ripreso la giornata mentre la lavoravamo. Non e' un guasto e non

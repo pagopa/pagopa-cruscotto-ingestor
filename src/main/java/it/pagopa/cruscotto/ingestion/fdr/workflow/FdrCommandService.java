@@ -185,8 +185,14 @@ public class FdrCommandService {
         for (LocalDate day : days) {
             runDay(batch, day);
         }
+        // Orologio riletto, NON il now di inizio metodo: il ciclo qui sopra copre tutte le
+        // giornate della richiesta e su un BOOTSTRAP sono ore. Col valore catturato all'avvio, un
+        // batch chiuso alle 14:17 si registrava come completato alle 10:00 - osservato sul primo
+        // giro reale contro dev, dove COMPLETED_AT precedeva di 2h50m la fine della sua ultima
+        // giornata. Vedi FdrDayProcessor#applyRetryBookkeeping per la forma generale del difetto.
         batchRepository.complete(batch.id(),
-                FdrBatchRepository.aggregate(batchRepository.findStatuses(batch.id())), now);
+                FdrBatchRepository.aggregate(batchRepository.findStatuses(batch.id())),
+                clock.instant());
     }
 
     /**

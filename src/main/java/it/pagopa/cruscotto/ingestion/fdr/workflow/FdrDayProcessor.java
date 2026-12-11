@@ -147,12 +147,12 @@ public class FdrDayProcessor {
         Map<FdrDataset, FdrDatasetResult> results = new EnumMap<>(FdrDataset.class);
         for (FdrDataset dataset : FdrDataset.values()) {
             if (scope == FdrDayScope.RESUME && lease.wasAlreadyDone(dataset)) {
-                results.put(dataset, carryOver(lease, dataset, now));
+                results.put(dataset, carryOver(lease, dataset));
                 continue;
             }
             FdrDatasetResult result = processDataset(lease, dataset,
                     discovery.filesOf(dataset), guard, runId, now);
-            result = applyRetryBookkeeping(lease, result, now);
+            result = applyRetryBookkeeping(lease, result);
             results.put(dataset, result);
         }
 
@@ -235,10 +235,15 @@ public class FdrDayProcessor {
      *
      * <p>I contatori in colonna <strong>non</strong> vengono riscritti: quelli sono i numeri veri
      * del tentativo riuscito, mentre il risultato che la ripresa si porta dietro li ha a zero.
+     *
+     * <p>L'istante si legge qui per la stessa ragione di {@link #applyRetryBookkeeping}: dal
+     * percorso di guasto di giornata questo metodo viene raggiunto anche ore dopo l'inizio, e
+     * {@code UPDATED_AT} deve dire quando la riga è stata toccata, non quando è partito il lavoro.
      */
-    private FdrDatasetResult carryOver(FdrDayLease lease, FdrDataset dataset, Instant now) {
+    private FdrDatasetResult carryOver(FdrDayLease lease, FdrDataset dataset) {
         FdrDatasetResult done = alreadyDone(lease, dataset);
-        statusRepository.restorePreviousOutcome(lease.statusIdOf(dataset), done.status(), now);
+        statusRepository.restorePreviousOutcome(lease.statusIdOf(dataset), done.status(),
+                clock.instant());
         return done;
     }
 
@@ -771,12 +776,12 @@ public class FdrDayProcessor {
             // Per la REINGESTION vale l'opposto ed e' giusto declassare: le due partizioni sono
             // gia' state svuotate, quindi quel COMPLETED non descrive piu' nulla.
             if (scope == FdrDayScope.RESUME && lease.wasAlreadyDone(dataset)) {
-                finished.put(dataset, carryOver(lease, dataset, now));
+                finished.put(dataset, carryOver(lease, dataset));
                 continue;
             }
             recordFailureEvent(batchId, lease.statusIdOf(dataset), businessDay, dataset,
                     FdrEventType.TECHNICAL_ERROR, "Discovery failed for the day", failure, now);
-            finished.put(dataset, applyRetryBookkeeping(lease, results.get(dataset), now));
+            finished.put(dataset, applyRetryBookkeeping(lease, results.get(dataset)));
         }
         releaseOwnership(lease);
         FdrDayResult day = new FdrDayResult(batchId, businessDay, aggregate(finished.values()),
@@ -793,9 +798,27 @@ public class FdrDayProcessor {
      * <p>Quando i tentativi finiscono l'esito diventa {@code FAILED} e {@code NEXT_ATTEMPT_AT}
      * resta vuoto: un poller che trovasse una data lì dentro riprenderebbe per sempre una giornata
      * che nessuno ha più intenzione di ritentare.
+     *
+     * <p><strong>L'istante si legge qui, e non arriva da fuori.</strong> La prima stesura
+     * riceveva il {@code now} catturato all'inizio di {@link #process}, cioè prima di scaricare e
+     * scrivere l'intera giornata. Su una giornata reale sono ore: nel primo giro contro dev,
+     * {@code COMPLETED_AT} è risultato uguale a {@code STARTED_AT} su tutti e quattro i dataset,
+     * mentre il lavoro era durato 4h16m — la colonna diceva che una giornata da 2,5 milioni di
+     * righe era finita nel secondo in cui era cominciata.
+     *
+     * <p>La colonna sbagliata era però il danno minore. Lo stesso istante alimenta
+     * {@code NEXT_ATTEMPT_AT}: su una giornata di quattro ore il tentativo successivo sarebbe
+     * stato fissato <em>tre ore nel passato</em>, quindi il poller l'avrebbe ripresa al primo
+     * giro utile. <strong>L'intervallo di un'ora sarebbe stato annullato in silenzio</strong> per
+     * qualunque giornata più lunga di un'ora, bruciando i cinque tentativi in pochi minuti — lo
+     * scenario che la separazione fra cadenza del poll e intervallo di retry esiste per evitare.
+     *
+     * <p>Nessun test con orologio fisso poteva accorgersene: con un {@code Clock} fermo l'istante
+     * catturato e quello letto coincidono. Serve un orologio che avanza, ed è ciò che fa
+     * {@code ilTempoDiChiusuraEQuelloDellaFineNonDellInizio}.
      */
-    private FdrDatasetResult applyRetryBookkeeping(FdrDayLease lease, FdrDatasetResult result,
-                                                   Instant now) {
+    private FdrDatasetResult applyRetryBookkeeping(FdrDayLease lease, FdrDatasetResult result) {
+        Instant now = clock.instant();
         long batchId = lease.batchId();
         LocalDate businessDay = lease.businessDay();
         long statusId = lease.statusIdOf(result.dataset());

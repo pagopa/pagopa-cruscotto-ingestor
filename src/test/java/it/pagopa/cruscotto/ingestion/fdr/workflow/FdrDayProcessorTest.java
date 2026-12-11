@@ -93,11 +93,15 @@ class FdrDayProcessorTest {
     }
 
     private FdrDayProcessor newProcessor(int maxAttempts) {
+        return newProcessor(maxAttempts, Clock.fixed(NOW, ZoneOffset.UTC));
+    }
+
+    private FdrDayProcessor newProcessor(int maxAttempts, Clock clock) {
         FdrProperties properties = new FdrProperties();
         properties.getRetry().setMaxAttempts(maxAttempts);
         return new FdrDayProcessor(discovery, contentReader, fileReader, rowWriter,
                 statusRepository, eventRepository, ownership, fileRepository,
-                new FdrRetryPolicy(properties), Clock.fixed(NOW, ZoneOffset.UTC));
+                new FdrRetryPolicy(properties), clock);
     }
 
     /**
@@ -509,6 +513,55 @@ class FdrDayProcessorTest {
 
         assertThat(day.status()).isEqualTo(FdrProcessingStatus.WAITING_RETRY);
         verify(statusRepository, times(2)).complete(anyLong(), any(), eq(NOW),
+                eq(NOW.plusSeconds(3600)));
+    }
+
+    /**
+     * Il tempo di chiusura è quello della fine, non quello dell'inizio — e il prossimo tentativo
+     * si conta da lì.
+     *
+     * <p>Una giornata reale dura ore: nel primo giro contro dev sono state 4h16m per 4,9 milioni
+     * di righe. Finché l'istante arrivava catturato dall'inizio di {@code process}, succedevano
+     * due cose insieme:
+     *
+     * <ul>
+     *   <li>{@code COMPLETED_AT} finiva uguale a {@code STARTED_AT} — osservato su tutti e quattro
+     *       i dataset, con {@code UPDATED_AT} invece corretto perché scritto dal rilascio del
+     *       possesso, che l'orologio lo rilegge;</li>
+     *   <li><strong>e {@code NEXT_ATTEMPT_AT} veniva fissato a un'ora dalla partenza</strong>,
+     *       cioè nel passato. Il poller dei retry l'avrebbe ripresa al primo giro utile e
+     *       l'intervallo di un'ora sarebbe stato annullato in silenzio su qualunque giornata più
+     *       lunga di un'ora, esaurendo i cinque tentativi in pochi minuti.</li>
+     * </ul>
+     *
+     * <p>Il secondo è il motivo per cui questo test esiste: la colonna sbagliata si nota
+     * guardando, un retry che non aspetta no.
+     *
+     * <p>L'orologio avanza <em>dentro</em> la discovery, così il valore catturato a inizio
+     * giornata e quello del momento della chiusura sono necessariamente diversi. Con
+     * {@link Clock#fixed} l'asserzione passerebbe anche con il difetto rimesso: è la ragione per
+     * cui gli altri test di questa classe, tutti a orologio fermo, non se ne sono accorti.
+     */
+    @Test
+    void ilTempoDiChiusuraEQuelloDellaFineNonDellInizio() {
+        FdrMutableClock clock = new FdrMutableClock(NOW);
+        processor = newProcessor(5, clock);
+        Duration lavoro = Duration.ofHours(4);
+        when(discovery.discover(DAY)).thenAnswer(invocation -> {
+            clock.advance(lavoro);
+            throw new FdrStorageException(
+                    FdrStorageException.Kind.LISTING_FAILED, "listing failed", null);
+        });
+
+        FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
+
+        Instant fine = NOW.plus(lavoro);
+        assertThat(day.status()).isEqualTo(FdrProcessingStatus.WAITING_RETRY);
+        verify(statusRepository, times(2)).complete(anyLong(), any(), eq(fine),
+                eq(fine.plusSeconds(3600)));
+        // L'asserzione che morde davvero: il prossimo tentativo deve stare nel futuro rispetto
+        // alla fine del lavoro. Col difetto varrebbe NOW+1h, cioe' tre ore prima della chiusura.
+        verify(statusRepository, never()).complete(anyLong(), any(), any(),
                 eq(NOW.plusSeconds(3600)));
     }
 

@@ -4,6 +4,7 @@ import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import org.junit.jupiter.api.Test;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -286,6 +287,40 @@ class FdrDailyServiceTest {
         verify(batchRepository).complete(77L, FdrProcessingStatus.FAILED, java.time.Instant.parse(
                 "2026-09-16T05:00:00Z"));
         verify(dayProcessor, never()).process(any(), any());
+    }
+
+    /**
+     * Anche il DAILY chiude il batch con l'ora della fine, non con quella delle 05:00.
+     *
+     * <p>È lo stesso difetto già corretto sul percorso dei comandi, ma questo è il percorso che
+     * gira <strong>ogni notte in produzione</strong>: fra il claim e la chiusura c'è
+     * {@code process()}, cioè l'intera giornata, che su dev è arrivata a durare più di due ore.
+     * Con l'istante catturato all'avvio, la durata di ogni DAILY risultava zero e non esisteva
+     * alcun modo, dalla tabella, di sapere quanto era costata una notte.
+     *
+     * <p>Gli altri test di questa classe verificano il timestamp con {@code any()} e girano a
+     * orologio fermo: nessuno di loro può distinguere i due istanti.
+     */
+    @Test
+    void ancheIlDailyChiudeIlBatchConLOraDellaFine() {
+        Instant avvio = Instant.parse("2026-09-16T05:00:00Z");
+        FdrMutableClock clock = new FdrMutableClock(avvio);
+        Duration lavoro = Duration.ofHours(2).plusMinutes(37);
+        when(batchRepository.findDailyOutcome(any())).thenReturn(Optional.empty());
+        givenClaimSucceeds();
+        when(batchRepository.createProcessing(any(), any(), any(), anyString(), any()))
+                .thenReturn(42L);
+        when(dayProcessor.process(any(), any())).thenAnswer(invocation -> {
+            clock.advance(lavoro);
+            return dayResult(42L, FdrProcessingStatus.COMPLETED);
+        });
+
+        new FdrDailyService(dayProcessor, batchRepository, ownership, statusRepository,
+                eventRepository, new FdrProperties(), clock).runDaily();
+
+        verify(batchRepository).complete(eq(42L), eq(FdrProcessingStatus.COMPLETED),
+                eq(avvio.plus(lavoro)));
+        verify(batchRepository, never()).complete(eq(42L), any(), eq(avvio));
     }
 
     private FdrDailyService serviceAt(String instant, FdrProperties properties) {

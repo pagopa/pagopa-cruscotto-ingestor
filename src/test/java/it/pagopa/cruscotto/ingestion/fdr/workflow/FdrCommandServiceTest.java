@@ -7,6 +7,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
@@ -193,6 +194,41 @@ class FdrCommandServiceTest {
         // Nessuna delle sessanta giornate intermedie viene toccata.
         verify(dayProcessor, never()).process(argThat(l -> l.batchId() == 1L && l.businessDay().equals(LocalDate.of(2026, 10, 11))), any());
         verify(preparer, never()).guardAndTruncate(eq(LocalDate.of(2026, 11, 1)), any());
+    }
+
+    /**
+     * Il batch si chiude con l'ora della fine, non con quella in cui è stato preso in carico.
+     *
+     * <p>Il ciclo sulle giornate sta in mezzo, e su un BOOTSTRAP sono ore: nel primo giro reale
+     * contro dev una richiesta da due giornate ha girato dalle 10:00 alle 14:17, e
+     * {@code COMPLETED_AT} si è registrato alle 10:00:44 — <strong>2h50m prima della fine della
+     * sua ultima giornata</strong>. Nessuno se n'era accorto perché gli altri test di questa
+     * classe verificano il timestamp con {@code any()} e girano a orologio fermo, dove il valore
+     * catturato all'avvio e quello del momento della chiusura sono lo stesso.
+     *
+     * <p>Non è solo una colonna sbagliata: è l'unico dato che dice quanto è durata una richiesta,
+     * e per una richiesta che non si chiude è il primo posto in cui si guarda.
+     */
+    @Test
+    void ilBatchSiChiudeConLOraDellaFineNonDiQuandoEStatoPreso() {
+        FdrMutableClock clock = new FdrMutableClock(NOW);
+        FdrCommandService lento = new FdrCommandService(batchRepository, dayProcessor, preparer,
+                eventRepository, ownership, statusRepository,
+                new FdrRetryPolicy(new FdrProperties()), new FdrProperties(), clock);
+        Duration perGiornata = Duration.ofMinutes(90);
+        reingestionOf(1L, List.of(D1, D2, D3));
+        when(preparer.preflight(any())).thenReturn(rebuildable());
+        when(dayProcessor.process(any(), any())).thenAnswer(invocation -> {
+            clock.advance(perGiornata);
+            return result(FdrProcessingStatus.COMPLETED);
+        });
+
+        lento.pollAndRun();
+
+        Instant fine = NOW.plus(perGiornata.multipliedBy(3));
+        verify(batchRepository).complete(eq(1L), any(), eq(fine));
+        // Col difetto il valore sarebbe l'istante del claim, quattro ore e mezza prima.
+        verify(batchRepository, never()).complete(eq(1L), any(), eq(NOW));
     }
 
     /**
