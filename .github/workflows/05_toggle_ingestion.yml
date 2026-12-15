@@ -1,4 +1,4 @@
-name: Toggle / Set Run Mode
+name: Toggle / Accendi e spegni i sottosistemi
 
 on:
   workflow_dispatch:
@@ -11,64 +11,26 @@ on:
           - dev
           - uat
           - prod
-      mode:
-        required: true
-        type: choice
-        description: Run mode (what runs)
-        default: BOTH
-        options:
-          - INGESTOR
-          - MASSIVE_SEARCH
-          - BOTH
       enabled:
         required: true
         type: choice
-        description: Scheduler on/off (stop = false)
+        description: Scheduler on/off - pausa generale, a false non gira niente
+        default: 'true'
         options:
           - 'true'
           - 'false'
-      # ─── FDR ─────────────────────────────────────────────────────────────────
-      # Quattro interruttori e non uno solo, perche' il modulo e' condizionato DUE volte:
-      # fdr.enabled crea i bean, e ogni job ha poi il proprio interruttore. La distinzione non e'
-      # pedanteria — accendere la feature per provare configurazione e discovery NON deve far
-      # partire da solo un DAILY che scrive in banca dati.
-      #
-      # OGNI ESECUZIONE DICHIARA LO STATO COMPLETO. Il deploy usa "helm upgrade --set": cio' che
-      # non viene passato torna al valore di helm/values-<env>.yaml. Se questi input fossero
-      # facoltativi, un toggle del solo lato ADX riporterebbe FDR al valore del file.
-      #
-      # I DEFAULT SONO ACCESI, allineati alla baseline dei values: la baseline voluta e' il
-      # componente completo in esercizio. Lasciarli spenti qui sarebbe una trappola — chi apre
-      # questo form per cambiare la sola modalita' si troverebbe i campi FDR prevalorizzati a
-      # false e, confermando, spegnerebbe FDR senza averlo chiesto.
+      ingestion_enabled:
+        required: true
+        type: choice
+        description: 'Ingestione ADX (position, token, transfer, extra info, eventi, riconciliazione)'
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
       fdr_enabled:
         required: true
         type: choice
-        description: 'FDR: master switch (crea i bean, non avvia nulla da solo)'
-        default: 'true'
-        options:
-          - 'true'
-          - 'false'
-      fdr_daily:
-        required: true
-        type: choice
-        description: 'FDR: job DAILY (05:00, giornata precedente)'
-        default: 'true'
-        options:
-          - 'true'
-          - 'false'
-      fdr_command:
-        required: true
-        type: choice
-        description: 'FDR: poller BOOTSTRAP / REINGESTION'
-        default: 'true'
-        options:
-          - 'true'
-          - 'false'
-      fdr_retry:
-        required: true
-        type: choice
-        description: 'FDR: poller dei retry e delle giornate abbandonate'
+        description: 'FDR (daily, poller comandi, poller retry)'
         default: 'true'
         options:
           - 'true'
@@ -87,48 +49,35 @@ jobs:
     name: Set run mode
     environment: ${{ inputs.environment }}
     steps:
-      # I job FDR girano solo se TUTTE E TRE le condizioni valgono — e' la regola di
-      # SchedulerModeReconciler, non una convenzione:
-      #     scheduler acceso  AND  modalita' che include l'ingestor  AND  fdr.enabled
-      # Alla partenza il reconciler pota dal job store i job FDR se anche una sola manca.
+      # Non esiste piu' una combinazione IMPOSSIBILE, ed e' il punto della semplificazione: i tre
+      # sottosistemi sono indipendenti e qualunque incrocio e' legittimo. Restano due situazioni
+      # che vale la pena segnalare senza bloccare - bloccare impedirebbe di mettere in pausa un
+      # ambiente, che e' proprio una delle cose per cui questo workflow esiste.
       #
-      # Qui si distingue fra IMPOSSIBILE e INERTE, e il trattamento e' diverso:
-      #   - chiedere un job FDR con il master spento non puo' funzionare in nessuna modalita':
-      #     e' un errore e il workflow si ferma;
-      #   - chiederlo con lo scheduler spento o in sola ricerca massiva e' una combinazione
-      #     legittima — si sta mettendo in pausa — ma i job non partiranno. Si avverte, non si
-      #     blocca, perche' bloccare impedirebbe di fermare un ambiente senza prima riscrivere
-      #     tutti gli interruttori FDR.
+      # Cosa NON si puo' spegnere da qui, e non e' una dimenticanza: manutenzione e anagrafiche.
+      # Non scrivono dato business e sul database fanno spazio invece di consumarlo, quindi non
+      # c'e' motivo di fermarle. Stavano nel gruppo dell'ingestione, ed e' il motivo per cui
+      # spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
       - name: Check the requested combination
         shell: bash
         env:
-          MODE: ${{ inputs.mode }}
           SCHEDULER: ${{ inputs.enabled }}
-          FDR_MASTER: ${{ inputs.fdr_enabled }}
-          FDR_DAILY: ${{ inputs.fdr_daily }}
-          FDR_COMMAND: ${{ inputs.fdr_command }}
-          FDR_RETRY: ${{ inputs.fdr_retry }}
+          INGESTION: ${{ inputs.ingestion_enabled }}
+          FDR: ${{ inputs.fdr_enabled }}
         run: |
           set -euo pipefail
 
-          richiesti=""
-          [ "$FDR_DAILY" = "true" ]   && richiesti="$richiesti DAILY"
-          [ "$FDR_COMMAND" = "true" ] && richiesti="$richiesti COMMAND"
-          [ "$FDR_RETRY" = "true" ]   && richiesti="$richiesti RETRY"
-
-          if [ -n "$richiesti" ] && [ "$FDR_MASTER" != "true" ]; then
-            echo "ERRORE: richiesti i job FDR ($richiesti ) con fdr_enabled=false."
-            echo "Il master crea i bean: senza, i job non esistono e nessuna modalita' li avvia."
-            exit 1
+          if [ "$SCHEDULER" != "true" ]; then
+            if [ "$INGESTION" = "true" ] || [ "$FDR" = "true" ]; then
+              echo "::warning::Scheduler spento: ne' ingestione ne' FDR verranno pianificati,"
+              echo "::warning::qualunque cosa dicano i loro interruttori. E' una pausa generale."
+            fi
+            echo "::notice::Pausa generale: il job store resta intatto e riaccendendo si ritrova cio' che c'era."
           fi
 
-          if [ "$FDR_MASTER" = "true" ] && [ "$SCHEDULER" != "true" ]; then
-            echo "::warning::FDR acceso ma scheduler spento: nessun job FDR verra' schedulato."
-          fi
-
-          if [ "$FDR_MASTER" = "true" ] && [ "$MODE" = "MASSIVE_SEARCH" ]; then
-            echo "::warning::FDR acceso in sola ricerca massiva: i job FDR appartengono al lato"
-            echo "::warning::ingestione e verranno potati dal job store all'avvio."
+          if [ "$SCHEDULER" = "true" ] && [ "$INGESTION" != "true" ] && [ "$FDR" != "true" ]; then
+            echo "::warning::Ingestione ADX e FDR entrambe spente: restano attive solo manutenzione,"
+            echo "::warning::anagrafiche e ricerca massiva. Nessun dato nuovo entrera' in banca dati."
           fi
 
           echo "Combinazione accettata."
@@ -168,12 +117,9 @@ jobs:
           helm_upgrade_options: >-
             --debug
             --set microservice-chart.azure.workloadIdentityClientId=${{ vars.WORKLOAD_IDENTITY_ID }}
-            --set-string microservice-chart.envConfig.APP_MODE=${{ inputs.mode }}
             --set-string microservice-chart.envConfig.SCHEDULER_ENABLED=${{ inputs.enabled }}
+            --set-string microservice-chart.envConfig.INGESTION_ENABLED=${{ inputs.ingestion_enabled }}
             --set-string microservice-chart.envConfig.FDR_ENABLED=${{ inputs.fdr_enabled }}
-            --set-string microservice-chart.envConfig.FDR_DAILY_ENABLED=${{ inputs.fdr_daily }}
-            --set-string microservice-chart.envConfig.FDR_COMMAND_ENABLED=${{ inputs.fdr_command }}
-            --set-string microservice-chart.envConfig.FDR_RETRY_POLL_ENABLED=${{ inputs.fdr_retry }}
             --set-string microservice-chart.podAnnotations.rolloutTrigger=${{ steps.rollout.outputs.timestamp }}
           timeout: '10m0s'
 
@@ -224,13 +170,13 @@ jobs:
         shell: bash
         run: |
           echo "Environment:             ${{ inputs.environment }}"
-          echo "APP_MODE:                ${{ inputs.mode }}"
-          echo "SCHEDULER_ENABLED:       ${{ inputs.enabled }}"
-          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}"
-          echo "FDR_DAILY_ENABLED:       ${{ inputs.fdr_daily }}"
-          echo "FDR_COMMAND_ENABLED:     ${{ inputs.fdr_command }}"
-          echo "FDR_RETRY_POLL_ENABLED:  ${{ inputs.fdr_retry }}"
+          echo "SCHEDULER_ENABLED:       ${{ inputs.enabled }}            (pausa generale)"
+          echo "INGESTION_ENABLED:       ${{ inputs.ingestion_enabled }}            (6 job ADX)"
+          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}            (3 job FDR)"
           echo "Rollout trigger:         ${{ steps.rollout.outputs.timestamp }}"
+          echo ""
+          echo "Sempre attivi a scheduler acceso, senza interruttore: anagrafiche, pulizia staging,"
+          echo "pulizia execution log, pulizia metadata batch, pulizia token registry, ANALYZE.""
           echo ""
           echo "I pod sono stati sostituiti e sono pronti: modalita' e interruttori si applicano"
           echo "all'avvio, quindi un toggle senza rollout non avrebbe alcun effetto sul processo"
