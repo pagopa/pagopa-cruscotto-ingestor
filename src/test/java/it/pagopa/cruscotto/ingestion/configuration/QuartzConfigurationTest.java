@@ -158,7 +158,14 @@ class QuartzConfigurationTest {
         }
     }
 
-    /** Il poller dei retry ha un cron suo, distinto dall'intervallo di un'ora fra due tentativi. */
+    /**
+     * Il poller dei retry ha un cron suo, distinto dall'intervallo fra due tentativi.
+     *
+     * <p>Il trigger governa <em>ogni quanto si guarda</em>, l'intervallo <em>quanto si aspetta</em>,
+     * e sono due decisioni diverse. L'asserzione non cabla la durata — e' una scelta del cliente,
+     * oggi mezz'ora — ma pretende che le due non coincidano: un poller alla stessa cadenza
+     * dell'intervallo trasformerebbe l'attesa in un ritardo medio di mezzo intervallo.
+     */
     @Test
     void ilPollerDeiRetryHaUnCronDistintoDallIntervallo() {
         FdrProperties properties = fdrWith(false, false, true);
@@ -167,7 +174,12 @@ class QuartzConfigurationTest {
                 "fdrRetryPollerTrigger");
 
         assertThat(trigger.getCronExpression()).isEqualTo(properties.getRetry().getPollCron());
-        assertThat(properties.getRetry().getInterval()).isEqualTo(java.time.Duration.ofHours(1));
+        assertThat(properties.getRetry().getInterval())
+                .isEqualTo(new FdrProperties().getRetry().getInterval());
+        assertThat(trigger.getCronExpression())
+                .as("il poll deve essere piu' fitto dell'intervallo, non uguale")
+                .isNotEqualTo("0 */" + properties.getRetry().getInterval().toMinutes()
+                        + " * * * ?");
     }
 
     /**

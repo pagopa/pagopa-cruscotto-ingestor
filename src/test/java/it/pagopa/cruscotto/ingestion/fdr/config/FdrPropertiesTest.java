@@ -82,7 +82,9 @@ class FdrPropertiesTest {
     /**
      * I default dichiarati. {@code enabled=false} e' il piu' importante: e' l'opposto di
      * {@code massive-search.enabled}, e invertirlo accenderebbe la feature ovunque al primo deploy.
-     * I due valori del retry sono quelli confermati dal cliente — 5 tentativi a un'ora di distanza.
+     * I due valori del retry sono quelli confermati dal cliente — 5 tentativi a mezz'ora di
+     * distanza. L'intervallo e' stato un'ora fino al 2026-12-11: il valore vive qui e in
+     * {@code application.yml}, e Helm non lo sovrascrive, quindi dev, uat e prod leggono questo.
      * Il container ha un default da quando il nome e' un fatto confermato, come per
      * {@code massive-search.storage.container}.
      */
@@ -95,7 +97,7 @@ class FdrPropertiesTest {
             assertThat(properties.getStorage().getContainer()).isEqualTo("fdr");
             assertThat(properties.getProcessing().getBatchSize()).isEqualTo(1000);
             assertThat(properties.getRetry().getMaxAttempts()).isEqualTo(5);
-            assertThat(properties.getRetry().getInterval()).isEqualTo(Duration.ofHours(1));
+            assertThat(properties.getRetry().getInterval()).isEqualTo(Duration.ofMinutes(30));
         });
     }
 
@@ -235,7 +237,15 @@ class FdrPropertiesTest {
         assertThat(bound.getStorage().getContainer()).isEqualTo("fdr");
         assertThat(bound.getProcessing().getBatchSize()).isEqualTo(1000);
         assertThat(bound.getRetry().getMaxAttempts()).isEqualTo(5);
-        assertThat(bound.getRetry().getInterval()).isEqualTo(Duration.ofHours(1));
+        assertThat(bound.getRetry().getInterval()).isEqualTo(Duration.ofMinutes(30));
+        // I due default devono dire la stessa cosa. Vivono in posti diversi — il Java e il YAML —
+        // e Helm non sovrascrive l'intervallo: se divergessero, quale dei due vince dipenderebbe
+        // da come l'applicazione e' avviata, che e' il modo peggiore di decidere una regola di
+        // business.
+        assertThat(bound.getRetry().getInterval())
+                .isEqualTo(new FdrProperties().getRetry().getInterval());
+        assertThat(bound.getRetry().getMaxAttempts())
+                .isEqualTo(new FdrProperties().getRetry().getMaxAttempts());
     }
 
     /**

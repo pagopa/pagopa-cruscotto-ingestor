@@ -24,11 +24,11 @@ import java.util.Set;
  * Riprende le giornate che aspettano un tentativo e quelle che un worker ha abbandonato.
  *
  * <p>Due intervalli distinti, e la distinzione conta: si <strong>polla</strong> ogni pochi minuti,
- * si <strong>ritenta</strong> dopo un'ora. Il poller non decide quando ritentare — quello e' scritto
+ * si <strong>ritenta</strong> dopo mezz'ora. Il poller non decide quando ritentare — quello e' scritto
  * in {@code NEXT_ATTEMPT_AT} dal core che ha registrato il guasto — decide solo con quanta
  * puntualita' se ne accorge. Un poll frequente rende il retry puntuale, non frequente.
  *
- * <p>Nessuno {@code sleep}: un thread fermo per un'ora occuperebbe un worker Quartz e non
+ * <p>Nessuno {@code sleep}: un thread fermo per mezz'ora occuperebbe un worker Quartz e non
  * sopravviverebbe comunque a un riavvio del pod. L'attesa sta a database.
  */
 @Slf4j

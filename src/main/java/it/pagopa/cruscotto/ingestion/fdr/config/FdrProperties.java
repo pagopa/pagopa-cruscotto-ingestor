@@ -117,8 +117,16 @@ public class FdrProperties {
         /** Maximum number of attempts for a single day, the first one included. */
         private int maxAttempts = 5;
 
-        /** Delay between two attempts on the same day. */
-        private Duration interval = Duration.ofHours(1);
+        /**
+         * Delay between two attempts on the same day. Thirty minutes, as the customer decided.
+         *
+         * <p>Not to be confused with {@link #pollCron}: this is <em>how long to wait</em> before
+         * trying again, while the poll cron is only <em>how punctually</em> the expiry of that
+         * wait is noticed. Collapsing the two would turn five attempts spread over two hours and a
+         * half into five attempts in twenty-five minutes, and a transient fault would not have the
+         * time to pass.
+         */
+        private Duration interval = Duration.ofMinutes(30);
 
         /** Whether the retry poller is scheduled at all. */
         private boolean pollEnabled = false;

@@ -188,7 +188,7 @@ fdr:
     poll-enabled: true
     poll-cron: ${FDR_RETRY_POLL_CRON:0 */5 * * * ?}
     max-attempts: ${FDR_RETRY_MAX_ATTEMPTS:5}
-    # Accorciato rispetto all'ora di produzione: un test non puo' aspettare sessanta minuti per
+    # Accorciato rispetto alla mezz'ora di produzione: un test non puo' aspettare trenta minuti per
     # vedere una ripresa.
     interval: ${FDR_RETRY_INTERVAL:2m}
   recovery:

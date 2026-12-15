@@ -14,7 +14,7 @@ import org.springframework.stereotype.Component;
  *
  * <p>Separato dal poller dei comandi perche' risponde a una domanda diversa — "c'e' qualcosa da
  * riprendere?" invece di "c'e' qualcosa da fare?" — e perche' i due hanno ritmi diversi: i comandi
- * vanno raccolti in fretta, i retry rispettano un'attesa di un'ora scritta a database.
+ * vanno raccolti in fretta, i retry rispettano l'attesa scritta a database (mezz'ora).
  */
 @Component
 @ConditionalOnProperty(prefix = "fdr", name = "enabled", havingValue = "true")

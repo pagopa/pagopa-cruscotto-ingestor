@@ -16,8 +16,8 @@ import java.time.Instant;
  * <p>La distinzione è la stessa che governa il fallback del writer, applicata un livello più in
  * alto: **ritentare serve solo se la prossima lettura può andare diversamente**. Un container
  * irraggiungibile, un database giù, un download interrotto: sì. Un dataset che non esiste, un
- * header che non corrisponde, una partizione mancante: no, e insistere cinque volte a un'ora di
- * distanza sposta solo di cinque ore il momento in cui qualcuno guarda il problema.
+ * header che non corrisponde, una partizione mancante: no, e insistere cinque volte a mezz'ora di
+ * distanza sposta solo di un paio d'ore il momento in cui qualcuno guarda il problema.
  *
  * <p>Il massimo dei tentativi viene da {@code fdr.retry.max-attempts} e l'intervallo da
  * {@code fdr.retry.interval}: nessuno dei due è scritto nel codice, perché sono una politica del

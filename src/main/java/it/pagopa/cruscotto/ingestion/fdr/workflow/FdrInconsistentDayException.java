@@ -20,7 +20,7 @@ import java.time.LocalDate;
  *
  * <h2>Non è ritentabile, e non è un WAITING_RETRY</h2>
  *
- * <p>Non è un guasto di Azure né del database: rileggere la stessa sorgente o riprovare fra un'ora
+ * <p>Non è un guasto di Azure né del database: rileggere la stessa sorgente o riprovare più tardi
  * ritroverebbe esattamente le stesse due righe discordi. Serve una decisione umana — in pratica una
  * REINGESTION — quindi la giornata viene chiusa come {@code FAILED} con un codice stabile e non
  * rimessa in coda. Lasciarla in attesa produrrebbe un tentativo fallito a ogni giro del poller, per

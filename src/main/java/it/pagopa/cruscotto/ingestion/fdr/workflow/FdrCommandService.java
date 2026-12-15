@@ -57,7 +57,7 @@ public class FdrCommandService {
      *
      * <p>{@code WAITING_RETRY} resta fuori: quella giornata ha gia' un orario per il tentativo
      * successivo ed e' del poller dei retry. Prenderla qui ne anticiperebbe il tentativo ignorando
-     * l'intervallo di un'ora, cioe' esaurirebbe i cinque disponibili prima che il guasto
+     * l'intervallo configurato, cioe' esaurirebbe i cinque disponibili prima che il guasto
      * transitorio abbia avuto il tempo di passare.
      */
     private static final Set<FdrProcessingStatus> COMMAND_CLAIMABLE =

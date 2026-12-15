@@ -132,16 +132,50 @@ class FdrRetryServiceTest {
                 .isEqualTo(5);
     }
 
-    /** L'intervallo fra due tentativi e il ritmo del poller sono due valori distinti. */
+    /**
+     * L'intervallo fra due tentativi e il ritmo del poller sono due valori distinti.
+     *
+     * <p>Si <strong>polla</strong> ogni cinque minuti, si <strong>ritenta</strong> dopo mezz'ora:
+     * il poller non decide quando ritentare — quello sta in {@code NEXT_ATTEMPT_AT}, scritto da
+     * chi ha registrato il guasto — decide con quanta puntualita' se ne accorge. Confonderli
+     * darebbe sei tentativi all'ora invece di due, esaurendo i cinque disponibili in venticinque
+     * minuti: la giornata diventerebbe terminale prima che un guasto transitorio abbia avuto il
+     * tempo di passare.
+     */
     @Test
     void lIntervalloDiRetryNonCoincideColRitmoDelPoller() {
         FdrProperties properties = new FdrProperties();
 
-        assertThat(properties.getRetry().getInterval()).isEqualTo(Duration.ofHours(1));
+        assertThat(properties.getRetry().getInterval()).isEqualTo(Duration.ofMinutes(30));
+        assertThat(properties.getRetry().getMaxAttempts()).isEqualTo(5);
         assertThat(properties.getRetry().getPollCron()).isNotBlank();
         assertThat(properties.getRetry().getPollCron())
-                .as("un poll orario renderebbe il tentativo puntuale a meno di un'ora di ritardo")
-                .isNotEqualTo("0 0 * * * ?");
+                .as("un poll alla stessa cadenza dell'intervallo renderebbe il tentativo puntuale "
+                        + "a meno di mezz'ora di ritardo")
+                .isNotEqualTo("0 */30 * * * ?");
+    }
+
+    /**
+     * Un poll <em>prima</em> della scadenza non deve riprendere la giornata.
+     *
+     * <p>La condizione e' {@code NEXT_ATTEMPT_AT <= now}, e il parametro che la rende vera e'
+     * l'istante del poll. Qui si verifica che a passare sia quello e non un valore gonfiato, che
+     * anticiperebbe ogni tentativo: con un poll ogni cinque minuti, sei occasioni all'ora di
+     * ripartire mezz'ora prima del dovuto.
+     */
+    @Test
+    void ilPollPortaLIstanteDelPollNonUnoAnticipato() {
+        FdrProperties properties = new FdrProperties();
+        Instant momentoDelPoll = NOW;
+
+        service(properties).findDue(momentoDelPoll);
+
+        ArgumentCaptor<Object> args = ArgumentCaptor.forClass(Object.class);
+        verify(jdbcTemplate).query(anyString(), any(RowMapper.class), args.capture(),
+                args.capture(), args.capture());
+        // Esatto, non "non oltre": qualunque scostamento in avanti riprenderebbe giornate non
+        // ancora scadute, e uno all'indietro ritarderebbe ogni tentativo.
+        assertThat(args.getAllValues().get(1)).isEqualTo(Timestamp.from(momentoDelPoll));
     }
 
     @Test

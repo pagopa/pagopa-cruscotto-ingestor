@@ -528,15 +528,15 @@ fdr:
     # Righe accumulate prima di scrivere su PostgreSQL: e' cio' che tiene limitata l'impronta
     # in memoria a prescindere dalla dimensione del file (gli archivi arrivano a ~400 MB).
     batch-size: ${FDR_BATCH_SIZE:1000}
-  # Retry tecnico della giornata, come confermato dal cliente: 5 tentativi a un'ora di distanza.
+  # Retry tecnico della giornata, come confermato dal cliente: 5 tentativi a mezz'ora di distanza.
   # Lo stato vive su FDR_INGESTION_STATUS (ATTEMPT_COUNT, NEXT_ATTEMPT_AT), quindi sopravvive al
   # riavvio del pod e alla retention di INGEST_EXECUTION_LOG.
   retry:
     max-attempts: ${FDR_RETRY_MAX_ATTEMPTS:5}
-    interval: ${FDR_RETRY_INTERVAL:1h}
+    interval: ${FDR_RETRY_INTERVAL:30m}
     # Il poller e' un'altra cosa dall'intervallo, e la distinzione va tenuta: NON si ritenta ogni
-    # cinque minuti, si *guarda* ogni cinque minuti se e' passata l'ora scritta su NEXT_ATTEMPT_AT.
-    # Un poll frequente rende il retry puntuale, non frequente.
+    # cinque minuti, si *guarda* ogni cinque minuti se e' arrivato il momento scritto su
+    # NEXT_ATTEMPT_AT. Un poll frequente rende il retry puntuale, non frequente.
     poll-enabled: ${FDR_RETRY_POLL_ENABLED:false}
     poll-cron: ${FDR_RETRY_POLL_CRON:0 */5 * * * ?}
   # Elaborazione giornaliera: l'unica che l'Ingestor avvia da solo. In produzione alle 05:00 sulla
