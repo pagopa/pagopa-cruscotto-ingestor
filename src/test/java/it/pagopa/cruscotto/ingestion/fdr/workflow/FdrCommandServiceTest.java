@@ -432,6 +432,47 @@ class FdrCommandServiceTest {
                 eq(NOW.plus(new FdrProperties().getRetry().getInterval())), any());
     }
 
+    /**
+     * Il prossimo tentativo si conta dal guasto, non dall'istante in cui la giornata è stata presa
+     * in carico.
+     *
+     * <p>Fra i due c'è il preflight, che non è un controllo veloce: apre <em>ogni</em> file del
+     * dataset finché non ne trova uno con righe — su una giornata reale sono decine di richieste
+     * ad Azure. E il ramo che stiamo esercitando è proprio quello in cui quelle richieste sono
+     * andate male, cioè il caso lento per definizione: un timeout si paga tutto prima di arrivare
+     * qui.
+     *
+     * <p>Con l'istante del claim, {@code NEXT_ATTEMPT_AT} risultava anticipato di tutta la durata
+     * del preflight, erodendo in silenzio l'intervallo di retry. Il gemello di questo ramo —
+     * {@code FdrRetryService#prepareReingestion} — rilegge già l'orologio: la divergenza fra i due
+     * era una svista, e questo test la tiene chiusa.
+     *
+     * <p>Il test gemello a orologio fermo, {@code unGuastoTecnicoLasciaLaGiornataRitentabileConUnOrario},
+     * non può distinguere i due istanti: lì coincidono.
+     */
+    @Test
+    void ilProssimoTentativoSiContaDalGuastoNonDalClaim() {
+        FdrMutableClock clock = new FdrMutableClock(NOW);
+        FdrCommandService lento = new FdrCommandService(batchRepository, dayProcessor, preparer,
+                eventRepository, ownership, statusRepository,
+                new FdrRetryPolicy(new FdrProperties()), new FdrProperties(), clock);
+        Duration preflightLento = Duration.ofMinutes(12);
+        reingestionOf(1L, List.of(D1));
+        when(preparer.preflight(D1)).thenAnswer(invocation -> {
+            clock.advance(preflightLento);
+            throw new IllegalStateException("azure unreachable");
+        });
+
+        lento.pollAndRun();
+
+        // Col difetto entrambi gli istanti sarebbero NOW, cioe' dodici minuti prima: l'intervallo
+        // di retry nascerebbe gia' in parte consumato.
+        Instant guasto = NOW.plus(preflightLento);
+        verify(statusRepository).settleDay(eq(1L), eq(D1), eq(FdrProcessingStatus.PROCESSING),
+                eq(FdrProcessingStatus.WAITING_RETRY), eq("IllegalStateException"), anyString(),
+                eq(guasto.plus(new FdrProperties().getRetry().getInterval())), eq(guasto));
+    }
+
     /** Un rifiuto riguarda la richiesta, non una giornata: l'evento non ne inventa una. */
     @Test
     void ilRifiutoDiUnaRichiestaNonSiAttribuisceAUnaGiornata() {

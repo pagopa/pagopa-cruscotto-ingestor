@@ -282,7 +282,7 @@ public class FdrCommandService {
 
         FdrLeaseGuard guard = ownership.guardFor(lease);
         try {
-            runOwnedDay(batch, day, lease, guard, now);
+            runOwnedDay(batch, day, lease, guard);
         } catch (FdrLeaseLostException e) {
             logLeaseLost(batch, day);
         }
@@ -297,7 +297,7 @@ public class FdrCommandService {
      * sta gia' ricostruendo.
      */
     private void runOwnedDay(FdrBatchRepository.FdrBatchRow batch, LocalDate day,
-                             FdrDayLease lease, FdrLeaseGuard guard, Instant now) {
+                             FdrDayLease lease, FdrLeaseGuard guard) {
         if (batch.workflow() == FdrWorkflow.REINGESTION) {
             FdrReingestionPreparer.FdrPreflightResult preflight;
             try {
@@ -305,23 +305,38 @@ public class FdrCommandService {
             } catch (RuntimeException e) {
                 // Un guasto tecnico non e' un "non ricostruibile": non si sa ancora nulla della
                 // sorgente, quindi la giornata resta intatta e va ritentata piu' tardi.
+                //
+                // OROLOGIO RILETTO, non il now ricevuto da runDay. Fra quella cattura e questo
+                // punto c'e' il preflight, che apre ogni file del dataset finche' non ne trova uno
+                // con righe: su una giornata reale sono decine di richieste ad Azure, e il ramo in
+                // cui ci troviamo e' proprio quello in cui sono andate male - cioe' il caso lento.
+                // Col valore vecchio NEXT_ATTEMPT_AT risulterebbe anticipato di tutta la durata del
+                // preflight, erodendo in silenzio l'intervallo di retry. Il gemello di questo ramo,
+                // FdrRetryService#prepareReingestion, rilegge gia' l'orologio: la divergenza fra i
+                // due era una svista, non una scelta.
+                Instant failedAt = clock.instant();
                 eventRepository.record(batch.id(), null, day, null, null,
                         FdrEventType.TECHNICAL_ERROR, FdrEventType.ERROR,
                         e.getClass().getSimpleName(), "Reingestion preflight failed",
-                        e.getMessage(), now);
+                        e.getMessage(), failedAt);
                 settleRefusedDay(batch, day, FdrProcessingStatus.WAITING_RETRY,
                         e.getClass().getSimpleName(), e.getMessage(),
-                        retryPolicy.nextAttemptAt(now), now);
+                        retryPolicy.nextAttemptAt(failedAt), failedAt);
                 return;
             }
             if (!preflight.rebuildable()) {
+                // Stessa ragione del ramo sopra: il preflight e' appena girato, e l'esito va
+                // datato adesso. Qui non c'e' NEXT_ATTEMPT_AT - il rifiuto e' terminale - ma la
+                // coerenza fra i due rami e' cio' che impedisce che il prossimo intervento ne
+                // corregga uno solo.
+                Instant refusedAt = clock.instant();
                 eventRepository.record(batch.id(), null, day, preflight.dataset(), null,
                         FdrEventType.FILE_STRUCTURAL_ERROR, FdrEventType.ERROR,
                         preflight.reasonCode(),
                         "Reingestion refused: the day is not rebuildable from the source",
-                        preflight.reason(), now);
+                        preflight.reason(), refusedAt);
                 settleRefusedDay(batch, day, FdrProcessingStatus.FAILED, preflight.reasonCode(),
-                        preflight.reason(), null, now);
+                        preflight.reason(), null, refusedAt);
                 return;
             }
             reingestionPreparer.guardAndTruncate(day, guard);

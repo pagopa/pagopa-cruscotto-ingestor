@@ -126,7 +126,12 @@ public class FdrDayProcessor {
         Objects.requireNonNull(scope, "scope");
         long batchId = lease.batchId();
         LocalDate businessDay = lease.businessDay();
-        Instant now = clock.instant();
+        // Nessun istante viene catturato qui, ed e' deliberato: una giornata dura ore, quindi un
+        // valore preso adesso sarebbe sbagliato ovunque venisse usato piu' tardi. Ogni punto che
+        // scrive un timestamp - esito, evento, riga del file - legge l'orologio per conto suo.
+        // Reintrodurre un "Instant now" in questo metodo e farlo scendere lungo la catena e'
+        // esattamente il difetto che ha prodotto COMPLETED_AT uguale a STARTED_AT e dodici eventi
+        // datati all'inizio della giornata invece che al momento in cui sono accaduti.
         String runId = "fdr-" + batchId + "-" + businessDay;
         FdrLeaseGuard guard = ownership.guardFor(lease);
 
@@ -135,14 +140,14 @@ public class FdrDayProcessor {
             discovery = discoveryService.discover(businessDay);
         } catch (RuntimeException e) {
             // La discovery e' di giornata: se fallisce, nessuno dei due dataset e' valutabile.
-            return finishAll(lease, scope, technicalResult(e), now, e);
+            return finishAll(lease, scope, technicalResult(e), e);
         }
         // La discovery puo' essere lenta quanto vuole Azure, quindi e' il primo punto in cui vale
         // la pena rifarsi vivi. Se nel frattempo qualcuno e' subentrato ci si ferma qui, prima di
         // aprire un solo file: proseguire significherebbe scaricare e analizzare centinaia di
         // megabyte per poi scoprire alla prima scrittura che non servivano a nulla.
         requireStillOwned(guard, lease);
-        recordDiscoveryAnomalies(batchId, businessDay, discovery, now);
+        recordDiscoveryAnomalies(batchId, businessDay, discovery);
 
         Map<FdrDataset, FdrDatasetResult> results = new EnumMap<>(FdrDataset.class);
         for (FdrDataset dataset : FdrDataset.values()) {
@@ -151,7 +156,7 @@ public class FdrDayProcessor {
                 continue;
             }
             FdrDatasetResult result = processDataset(lease, dataset,
-                    discovery.filesOf(dataset), guard, runId, now);
+                    discovery.filesOf(dataset), guard, runId);
             result = applyRetryBookkeeping(lease, result);
             results.put(dataset, result);
         }
@@ -276,7 +281,7 @@ public class FdrDayProcessor {
      * tutte la stessa cosa.
      */
     private void recordDiscoveryAnomalies(long batchId, LocalDate businessDay,
-                                          FdrDayDiscovery discovery, Instant now) {
+                                          FdrDayDiscovery discovery) {
         List<FdrInvalidEntry> invalid = discovery.invalidEntries();
         if (invalid.isEmpty()) {
             return;
@@ -289,21 +294,21 @@ public class FdrDayProcessor {
         recordQuietly(batchId, null, businessDay, null, null,
                 FdrEventType.DISCOVERY_ANOMALIES, FdrEventType.WARNING, "DISCOVERY_ANOMALIES",
                 "Blob entries that cannot be processed", "entries=" + invalid.size()
-                        + " " + byReason, now);
+                        + " " + byReason);
     }
 
     // ─── Un dataset ──────────────────────────────────────────────────────────────
 
     private FdrDatasetResult processDataset(FdrDayLease lease, FdrDataset dataset,
                                             List<FdrBlobFile> files, FdrLeaseGuard guard,
-                                            String runId, Instant now) {
+                                            String runId) {
         long batchId = lease.batchId();
         LocalDate businessDay = lease.businessDay();
         long statusId = lease.statusIdOf(dataset);
         if (files.isEmpty()) {
             recordQuietly(batchId, statusId, businessDay, dataset, null,
                     FdrEventType.DATASET_MISSING, FdrEventType.WARNING, "DATASET_MISSING",
-                    "No file found for the dataset after a successful discovery", null, now);
+                    "No file found for the dataset after a successful discovery", null);
             return FdrDatasetResult.of(dataset, FdrProcessingStatus.MISSING, 0, 0,
                     "DATASET_MISSING", "no file published for this day");
         }
@@ -311,7 +316,7 @@ public class FdrDayProcessor {
         DatasetTotals totals = new DatasetTotals();
         try {
             for (FdrBlobFile file : files) {
-                processFile(lease, dataset, file, guard, runId, now, totals);
+                processFile(lease, dataset, file, guard, runId, totals);
                 // Fra un file e il successivo non c'e' alcuna transazione aperta: e' il punto
                 // naturale in cui rifarsi vivi senza disturbare una scrittura in corso.
                 guard.renewIfDue(clock.instant());
@@ -324,10 +329,10 @@ public class FdrDayProcessor {
             // intatta fino al servizio, che si limita a prenderne atto.
             throw e;
         } catch (IOException | RuntimeException e) {
-            return failedOrRetryable(batchId, businessDay, dataset, statusId, now, totals, e);
+            return failedOrRetryable(batchId, businessDay, dataset, statusId, totals, e);
         }
 
-        return outcomeOf(batchId, businessDay, dataset, statusId, now, totals);
+        return outcomeOf(batchId, businessDay, dataset, statusId, totals);
     }
 
     /**
@@ -339,7 +344,7 @@ public class FdrDayProcessor {
      * pod è morto a metà; chiuderla prima permetterebbe un {@code COMPLETED} su dati mai scritti.
      */
     private void processFile(FdrDayLease lease, FdrDataset dataset, FdrBlobFile file,
-                             FdrLeaseGuard guard, String runId, Instant now, DatasetTotals totals)
+                             FdrLeaseGuard guard, String runId, DatasetTotals totals)
             throws IOException {
         long batchId = lease.batchId();
         LocalDate businessDay = lease.businessDay();
@@ -373,7 +378,7 @@ public class FdrDayProcessor {
 
         // Da qui in poi il dato business è committato, e tutto il resto è tracciatura: un suo
         // guasto non deve poter danneggiare il dato vero. Vedi recordAudit.
-        recordAudit(fileId, batchId, businessDay, dataset, file, statusId, runId, now, read,
+        recordAudit(fileId, batchId, businessDay, dataset, file, statusId, runId, read,
                 written);
     }
 
@@ -418,10 +423,10 @@ public class FdrDayProcessor {
      * mai dichiarata completa su dati che non ci sono.
      */
     private void recordAudit(long fileId, long batchId, LocalDate businessDay, FdrDataset dataset,
-                             FdrBlobFile file, long statusId, String runId, Instant now,
+                             FdrBlobFile file, long statusId, String runId,
                              FdrFileReadResult read, FdrWriteResult written) {
         try {
-            recordFileEvents(batchId, businessDay, dataset, file, statusId, runId, now, read,
+            recordFileEvents(batchId, businessDay, dataset, file, statusId, runId, read,
                     written);
             FdrFileCounters counters = FdrFileCounters.completed(read, written);
             fileRepository.complete(fileId, fileOutcome(read, counters), counters, clock.instant());
@@ -474,19 +479,19 @@ public class FdrDayProcessor {
      * </ul>
      */
     private void recordFileEvents(long batchId, LocalDate businessDay, FdrDataset dataset,
-                                  FdrBlobFile file, long statusId, String runId, Instant now,
+                                  FdrBlobFile file, long statusId, String runId,
                                   FdrFileReadResult read, FdrWriteResult written) {
         if (read.isEmptySource()) {
             recordQuietly(batchId, statusId, businessDay, dataset, file.blobName(),
                     FdrEventType.EMPTY_SOURCE_FILE, FdrEventType.WARNING, "EMPTY_SOURCE_FILE",
-                    "Valid file with a header and no data rows", null, now);
+                    "Valid file with a header and no data rows", null);
         }
 
         long discarded = read.rejectedRows() + written.rowsRejected();
         if (discarded > 0) {
             recordQuietly(batchId, statusId, businessDay, dataset, file.blobName(),
                     FdrEventType.ROWS_DISCARDED, FdrEventType.WARNING, "ROWS_DISCARDED",
-                    "Rows that did not reach the database", discardDetail(read, written), now);
+                    "Rows that did not reach the database", discardDetail(read, written));
         }
 
         // Un evento per file e per tentativo, e solo se qualcosa e' rimasto irrisolto. Il caso
@@ -497,7 +502,7 @@ public class FdrDayProcessor {
             recordQuietly(batchId, statusId, businessDay, dataset, file.blobName(),
                     FdrEventType.ANAGRAFICA_RESOLUTION_FAILED, FdrEventType.WARNING,
                     "ANAG_UNRESOLVED", "FDR anagrafica codes left unresolved",
-                    anagUnresolvedDetail(anag), now);
+                    anagUnresolvedDetail(anag));
         }
     }
 
@@ -632,14 +637,14 @@ public class FdrDayProcessor {
     // lunga dei 35 caratteri del profilo noto - lo trova li', e nel log a livello DEBUG.
 
     private FdrDatasetResult outcomeOf(long batchId, LocalDate businessDay, FdrDataset dataset,
-                                       long statusId, Instant now, DatasetTotals totals) {
+                                       long statusId, DatasetTotals totals) {
         if (totals.rowsSource == 0) {
             // File presenti ma zero record: la sorgente e' stata letta correttamente, quindi
             // rileggerla non cambierebbe nulla. Terminale, non ritentabile.
             recordQuietly(batchId, statusId, businessDay, dataset, null,
                     FdrEventType.EMPTY_DATASET, FdrEventType.ERROR, "EMPTY_DATASET",
                     "Files present but no data row in the whole dataset",
-                    "files=" + totals.emptyFiles, now);
+                    "files=" + totals.emptyFiles);
             return FdrDatasetResult.of(dataset, FdrProcessingStatus.FAILED, 0, 0, "EMPTY_DATASET",
                     "no data row in any file of the dataset");
         }
@@ -686,10 +691,10 @@ public class FdrDayProcessor {
      */
     private void recordFailureEvent(long batchId, long statusId, LocalDate businessDay,
                                     FdrDataset dataset, String eventType, String message,
-                                    Exception failure, Instant now) {
+                                    Exception failure) {
         RuntimeException auditFailure = recordQuietly(batchId, statusId, businessDay, dataset,
                 null, eventType, FdrEventType.ERROR, failure.getClass().getSimpleName(), message,
-                failure.getMessage(), now);
+                failure.getMessage());
         if (auditFailure != null) {
             failure.addSuppressed(auditFailure);
         }
@@ -708,16 +713,32 @@ public class FdrDayProcessor {
      * dataset restava senza esito — quindi in {@code PROCESSING} invece che in
      * {@code WAITING_RETRY}, recuperabile solo alla scadenza del lease.
      *
+     * <p><strong>L'istante è letto qui e non arriva dal chiamante.</strong> Un evento dice
+     * <em>quando</em> è successo qualcosa, quindi l'unico istante corretto è quello del momento in
+     * cui lo si scrive. Finché arrivava da fuori, tutti i siti lo ereditavano dal {@code now}
+     * catturato a inizio giornata, e sui dati reali di dev si vedeva: i dodici eventi
+     * {@code EMPTY_SOURCE_FILE} delle due giornate portavano l'ora d'inizio — fino a
+     * <strong>2h47m prima</strong> del file che descrivono — e <em>tutti gli eventi di una
+     * giornata condividevano lo stesso timestamp al secondo</em>, quindi non erano ordinabili fra
+     * loro. Su una tabella che esiste per la diagnostica è la proprietà che serve di più.
+     *
+     * <p>Leggerlo in questo punto unico, invece che nei sette siti chiamanti, è ciò che lo rende
+     * duraturo: {@code esisteUnSoloPuntoCheScriveEventi} impone che la scrittura sul repository
+     * degli eventi compaia una volta sola in questa classe, quindi ogni evento futuro passa di
+     * qui e non può tornare a ereditare un istante vecchio. (Quel test conta le occorrenze nel
+     * sorgente, quindi nemmeno un commento può nominare quella chiamata: se lo facesse, la
+     * conterebbe.)
+     *
      * @return l'eccezione dell'audit se c'è stata, così che il chiamante possa agganciarla al
      *         guasto originale; {@code null} se la scrittura è andata a buon fine
      */
     private RuntimeException recordQuietly(long batchId, Long statusId, LocalDate businessDay,
                                            FdrDataset dataset, String blobName, String eventType,
                                            String severity, String code, String message,
-                                           String detail, Instant now) {
+                                           String detail) {
         try {
             eventRepository.record(batchId, statusId, businessDay, dataset, blobName, eventType,
-                    severity, code, message, detail, now);
+                    severity, code, message, detail, clock.instant());
             return null;
         } catch (RuntimeException e) {
             try (MdcScope ignored = MdcScope.phase("FDR_EVENT");
@@ -735,13 +756,13 @@ public class FdrDayProcessor {
     }
 
     private FdrDatasetResult failedOrRetryable(long batchId, LocalDate businessDay,
-                                               FdrDataset dataset, long statusId, Instant now,
+                                               FdrDataset dataset, long statusId,
                                                DatasetTotals totals, Exception failure) {
         boolean retryable = retryPolicy.isRetryable(failure);
         String eventType = retryable ? FdrEventType.TECHNICAL_ERROR
                 : FdrEventType.FILE_STRUCTURAL_ERROR;
         recordFailureEvent(batchId, statusId, businessDay, dataset, eventType,
-                "Dataset processing stopped", failure, now);
+                "Dataset processing stopped", failure);
 
         FdrProcessingStatus status = retryable ? FdrProcessingStatus.WAITING_RETRY
                 : FdrProcessingStatus.FAILED;
@@ -762,7 +783,7 @@ public class FdrDayProcessor {
 
     private FdrDayResult finishAll(FdrDayLease lease, FdrDayScope scope,
                                    Map<FdrDataset, FdrDatasetResult> results,
-                                   Instant now, RuntimeException failure) {
+                                   RuntimeException failure) {
         long batchId = lease.batchId();
         LocalDate businessDay = lease.businessDay();
         Map<FdrDataset, FdrDatasetResult> finished = new EnumMap<>(FdrDataset.class);
@@ -780,7 +801,7 @@ public class FdrDayProcessor {
                 continue;
             }
             recordFailureEvent(batchId, lease.statusIdOf(dataset), businessDay, dataset,
-                    FdrEventType.TECHNICAL_ERROR, "Discovery failed for the day", failure, now);
+                    FdrEventType.TECHNICAL_ERROR, "Discovery failed for the day", failure);
             finished.put(dataset, applyRetryBookkeeping(lease, results.get(dataset)));
         }
         releaseOwnership(lease);
@@ -834,7 +855,7 @@ public class FdrDayProcessor {
                 recordQuietly(batchId, statusId, businessDay, result.dataset(), null,
                         FdrEventType.RETRY_SCHEDULED, FdrEventType.WARNING, "RETRY_SCHEDULED",
                         "Another attempt was scheduled",
-                        "attempt=" + attemptNo + "/" + retryPolicy.maxAttempts(), now);
+                        "attempt=" + attemptNo + "/" + retryPolicy.maxAttempts());
             } else {
                 finalResult = FdrDatasetResult.of(result.dataset(), FdrProcessingStatus.FAILED,
                         result.rowsSource(), result.rowsProcessed(), "RETRY_EXHAUSTED",
@@ -842,7 +863,7 @@ public class FdrDayProcessor {
                 recordQuietly(batchId, statusId, businessDay, result.dataset(), null,
                         FdrEventType.RETRY_EXHAUSTED, FdrEventType.ERROR, "RETRY_EXHAUSTED",
                         "No attempt left for this day",
-                        "attempts=" + attemptNo + "/" + retryPolicy.maxAttempts(), now);
+                        "attempts=" + attemptNo + "/" + retryPolicy.maxAttempts());
             }
         }
 

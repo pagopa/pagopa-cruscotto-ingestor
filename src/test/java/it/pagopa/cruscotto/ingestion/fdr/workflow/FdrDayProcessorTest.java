@@ -44,6 +44,7 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -374,6 +375,51 @@ class FdrDayProcessorTest {
         assertThat(day.status()).isEqualTo(FdrProcessingStatus.COMPLETED_WITH_WARNING);
         verify(eventRepository, atLeastOnce()).record(anyLong(), any(), any(), any(), any(),
                 eq(FdrEventType.EMPTY_SOURCE_FILE), any(), any(), any(), any(), any());
+    }
+
+    /**
+     * Un evento è datato al momento in cui accade, non all'inizio della giornata.
+     *
+     * <p>Osservato sui dati reali di dev prima della correzione: i dodici eventi
+     * {@code EMPTY_SOURCE_FILE} delle due giornate ingerite portavano <em>tutti</em> l'istante del
+     * claim — fino a <strong>2h47m prima</strong> del file che descrivono — e, cosa peggiore,
+     * <em>tutti gli eventi di una stessa giornata condividevano il medesimo timestamp al
+     * secondo</em>. Su una tabella il cui unico scopo è la diagnostica significa non poterli
+     * ordinare fra loro né incrociarli con il log dei file, che invece ha sempre avuto l'ora
+     * giusta.
+     *
+     * <p>Qui l'orologio avanza <em>mentre</em> i file vengono letti, quindi i due eventi cadono in
+     * istanti diversi fra loro e diversi dall'inizio: è la proprietà che un orologio fermo non può
+     * esprimere.
+     */
+    @Test
+    void unEventoEDatatoAQuandoAccadeNonAllInizioDellaGiornata() {
+        FdrMutableClock clock = new FdrMutableClock(NOW);
+        processor = newProcessor(5, clock);
+        Duration perFile = Duration.ofMinutes(40);
+        givenDiscovery(List.of(file(FdrDataset.FLUSSI_RENDICONTAZIONE)),
+                List.of(file(FdrDataset.IUV_RENDICONTATI)));
+        when(contentReader.open(any())).thenAnswer(invocation -> {
+            clock.advance(perFile);
+            return new ByteArrayInputStream(new byte[0]);
+        });
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
+                .thenAnswer(invocation -> session(write(0, 0, FdrTruncationSummary.none())));
+        when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
+                .thenReturn(read(0, 0, 0));
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        ArgumentCaptor<Instant> quando = ArgumentCaptor.forClass(Instant.class);
+        verify(eventRepository, atLeast(2)).record(anyLong(), any(), any(), any(), any(),
+                eq(FdrEventType.EMPTY_SOURCE_FILE), any(), any(), any(), any(),
+                quando.capture());
+        // Nessun evento porta l'istante d'inizio, ed e' l'asserzione che morde: col difetto li
+        // porterebbero tutti.
+        assertThat(quando.getAllValues()).doesNotContain(NOW);
+        // E non sono tutti uguali fra loro: due file letti a quaranta minuti di distanza devono
+        // produrre eventi distinguibili nel tempo.
+        assertThat(quando.getAllValues()).doesNotHaveDuplicates();
     }
 
     /**

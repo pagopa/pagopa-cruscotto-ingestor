@@ -55,6 +55,12 @@ public record FdrDayLease(long batchId,
      *
      * <p>Chi riprende una giornata deve saltarlo: la scrittura FDR e' un INSERT fedele, senza
      * deduplica, quindi rielaborare un dataset gia' scritto non lo aggiorna — lo duplica.
+     *
+     * <p><strong>Copre il dataset concluso intero, non quello fermatosi a meta'.</strong> Un
+     * dataset in {@link FdrProcessingStatus#WAITING_RETRY} o {@link FdrProcessingStatus#FAILED}
+     * puo' avere righe gia' committate — i file si scrivono uno dopo l'altro in transazioni
+     * proprie — e qui risulta <em>non</em> gia' fatto, quindi viene rielaborato dal primo file.
+     * E' un rischio di duplicazione noto e aperto: vedi {@link FdrProcessingStatus#isSettled()}.
      */
     public boolean wasAlreadyDone(FdrDataset dataset) {
         FdrProcessingStatus status = previousStatus.get(dataset);

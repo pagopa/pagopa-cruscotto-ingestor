@@ -70,12 +70,22 @@ public enum FdrProcessingStatus {
      * {@link #isTerminalSuccess()}, che invece decide se {@code FdrDayScope.RESUME} può
      * <em>saltare</em> il dataset.
      *
-     * <p>La differenza fra le due conta, ed è misurabile: un dataset terminale <em>non</em> di
-     * successo ha scritto <strong>zero</strong> righe business — {@link #FAILED} si raggiunge solo
-     * con {@code X = 0} o {@code N = 0}, {@link #MISSING} senza alcun file — quindi rielaborarlo non
-     * può duplicare nulla, e su una giornata che si sta comunque ritentando è semmai un'occasione in
-     * più. {@link #COMPLETED_WITH_WARNING} invece le righe le ha scritte, ed è per questo che RESUME
-     * lo salta.
+     * <p>La differenza fra le due conta: {@link #COMPLETED_WITH_WARNING} ha scritto righe, ed è per
+     * questo che RESUME lo salta.
+     *
+     * <p><strong>ATTENZIONE — qui c'era un'affermazione sbagliata, e vale la pena ricordarla perché
+     * è l'errore naturale.</strong> Si leggeva che un dataset terminale non di successo ha scritto
+     * <em>zero</em> righe, quindi rielaborarlo non può duplicare nulla. È vero solo per
+     * {@link #MISSING} (nessun file) e per il ramo {@code EMPTY_DATASET} di {@link #FAILED}. Non è
+     * vero per {@link #FAILED} raggiunto da {@code FdrDayProcessor#failedOrRetryable} con un guasto
+     * non ritentabile — un header incompatibile sul settimo di undici file, per dire: i primi sei
+     * sono già committati, perché ogni file si scrive in transazioni limitate per conto suo. Lo
+     * stesso vale per {@link #WAITING_RETRY}.
+     *
+     * <p>Conseguenza, <strong>aperta e non risolta</strong>: riprendere un dataset che si è fermato
+     * a metà ne <em>duplica</em> le righe già scritte, perché la scrittura è un INSERT fedele e
+     * {@code FdrDayScope.RESUME} non è un checkpoint di file. La granularità del dataset è sicura
+     * solo quando il dataset è intero. Vedi l'handover FDR.
      */
     public boolean isSettled() {
         return isTerminalSuccess() || this == FAILED || this == MISSING;
