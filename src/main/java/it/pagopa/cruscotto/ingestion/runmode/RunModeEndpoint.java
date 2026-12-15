@@ -32,20 +32,34 @@ import java.util.Map;
 public class RunModeEndpoint {
 
     private final AppModeProperties appModeProperties;
+    private final it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties;
+    private final it.pagopa.cruscotto.ingestion.massivesearch.config.MassiveSearchProperties massiveSearchProperties;
     private final Scheduler scheduler;
 
-    public RunModeEndpoint(AppModeProperties appModeProperties, Scheduler scheduler) {
+    public RunModeEndpoint(AppModeProperties appModeProperties,
+                           it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties,
+                           it.pagopa.cruscotto.ingestion.massivesearch.config.MassiveSearchProperties massiveSearchProperties,
+                           Scheduler scheduler) {
         this.appModeProperties = appModeProperties;
+        this.fdrProperties = fdrProperties;
+        this.massiveSearchProperties = massiveSearchProperties;
         this.scheduler = scheduler;
     }
 
+    /**
+     * I tre sottosistemi sono indipendenti, quindi vanno riportati tutti e tre: dire «l'ingestione
+     * e' spenta» senza dire cosa fa FDR non risponde alla domanda per cui questo endpoint esiste.
+     * La pausa generale vince su tutti, ed e' per questo che compaiono come «active» e non come
+     * «enabled» — sono il prodotto dell'interruttore di gruppo con quello generale.
+     */
     @ReadOperation
     public Map<String, Object> runMode() {
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("mode", appModeProperties.getMode());
-        out.put("schedulerEnabled", appModeProperties.isSchedulerEnabled());
+        boolean schedulerEnabled = appModeProperties.isSchedulerEnabled();
+        out.put("schedulerEnabled", schedulerEnabled);
         out.put("ingestionActive", appModeProperties.ingestionActive());
-        out.put("massiveSearchActive", appModeProperties.massiveSearchActive());
+        out.put("fdrActive", schedulerEnabled && fdrProperties.isEnabled());
+        out.put("massiveSearchActive", schedulerEnabled && massiveSearchProperties.getScheduler().isEnabled());
         out.put("scheduler", schedulerInfo());
         out.put("triggers", triggers());
         return out;

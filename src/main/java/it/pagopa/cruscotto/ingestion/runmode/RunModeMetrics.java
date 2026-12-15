@@ -17,9 +17,16 @@ public class RunModeMetrics {
 
     private final Scheduler scheduler;
 
-    public RunModeMetrics(MeterRegistry registry, AppModeProperties appModeProperties, Scheduler scheduler) {
+    public RunModeMetrics(MeterRegistry registry, AppModeProperties appModeProperties,
+                          it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties,
+                          Scheduler scheduler) {
         this.scheduler = scheduler;
-        Tags tags = Tags.of("mode", appModeProperties.getMode().name());
+        // Due etichette al posto della vecchia "mode", che descriveva un unico interruttore a tre
+        // valori e non esiste piu'. La cardinalita' resta 1 per pod: sono fissate alla costruzione
+        // e non cambiano a caldo, perche' gli interruttori si leggono solo all'avvio.
+        Tags tags = Tags.of(
+                "ingestion", Boolean.toString(appModeProperties.isIngestionEnabled()),
+                "fdr", Boolean.toString(fdrProperties.isEnabled()));
         registry.gauge("ingestor.scheduler.up", tags, this, RunModeMetrics::schedulerUp);
         registry.gauge("ingestor.scheduler.executing.jobs", tags, this, RunModeMetrics::executingJobs);
     }

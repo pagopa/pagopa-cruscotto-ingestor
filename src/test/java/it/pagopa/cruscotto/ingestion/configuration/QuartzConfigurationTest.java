@@ -290,4 +290,71 @@ class QuartzConfigurationTest {
                 .findFirst()
                 .orElseThrow(() -> new AssertionError("trigger non registrato: " + name));
     }
+
+    /**
+     * Fixture con manutenzione e cron veri, perche' {@link #configurationWith(FdrProperties)}
+     * disattiva tutto e quindi non puo' dire niente su quali trigger nascano.
+     *
+     * <p>I cleanup restano ai propri default, che sono accesi con il loro cron: e' la
+     * configurazione reale, ed e' quella su cui ha senso osservare l'effetto dell'interruttore di
+     * gruppo.</p>
+     */
+    private static QuartzConfiguration configurationConManutenzioneAttiva(boolean ingestionEnabled) {
+        IngestionConfig ingestionConfig = new IngestionConfig();
+        for (EntityName entity : EntityName.values()) {
+            IngestionConfig.JobCronConfig job = new IngestionConfig.JobCronConfig();
+            job.setEnabled(true);
+            job.setCron("0 0/5 * * * ?");
+            ingestionConfig.getQuartz().getJobs().put(entity, job);
+        }
+
+        DbSchemaConfig dbSchemaConfig = new DbSchemaConfig();
+        dbSchemaConfig.setSchema("cruscotto");
+
+        AppModeProperties appMode = new AppModeProperties();
+        appMode.setIngestionEnabled(ingestionEnabled);
+
+        return new QuartzConfiguration(ingestionConfig, dbSchemaConfig, appMode, new FdrProperties());
+    }
+
+    /**
+     * <strong>Il test che ancora la ragione della modifica, dal lato della registrazione.</strong>
+     *
+     * <p>Con l'ingestione spenta i suoi job e i suoi trigger non nascono, ma manutenzione e
+     * anagrafiche restano pianificate. Prima il metodo di factory usciva in anticipo e non
+     * registrava <em>nulla</em>: spegnere l'ingestione per fare spazio sul database portava via
+     * anche il job che pota {@code STG_INGEST_ERROR}, cioe' precisamente quello che serviva.</p>
+     *
+     * <p>{@code executionLogCleanupJob} compare fra i JobDetail ma non fra i trigger: il suo
+     * interruttore e' un campo {@code @Value} che qui non viene iniettato. E' la fixture, non il
+     * comportamento — per questo l'asserzione sui trigger nomina gli altri.</p>
+     */
+    @Test
+    void laManutenzioneRestaPianificataConLIngestioneSpenta() {
+        QuartzConfiguration configuration = configurationConManutenzioneAttiva(false);
+
+        assertThat(namesOf(configuration.buildJobDetails()))
+                .containsAll(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES)
+                .doesNotContainAnyElementsOf(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        assertThat(triggerNamesOf(configuration))
+                .contains("stagingErrorCleanupTrigger", "tokenRegistryCleanupTrigger",
+                        "batchMetadataCleanupTrigger", "statisticsRefreshTrigger",
+                        "anagDescriptionImportTrigger")
+                .doesNotContain("positionImportTrigger", "positionTokensImportTrigger",
+                        "positionTransfersImportTrigger", "extraInfoImportTrigger",
+                        "eventsWfImportTrigger", "reconciliationTrigger");
+    }
+
+    /** Riaccendendo l'interruttore di gruppo i job dell'ingestione tornano, senza toccare il resto. */
+    @Test
+    void conLIngestioneAccesaISuoiJobTornano() {
+        QuartzConfiguration configuration = configurationConManutenzioneAttiva(true);
+
+        assertThat(namesOf(configuration.buildJobDetails()))
+                .containsAll(SchedulerModeReconciler.INGESTION_JOB_NAMES)
+                .containsAll(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+        assertThat(triggerNamesOf(configuration))
+                .contains("positionImportTrigger", "eventsWfImportTrigger",
+                        "stagingErrorCleanupTrigger", "anagDescriptionImportTrigger");
+    }
 }

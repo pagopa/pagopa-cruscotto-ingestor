@@ -62,13 +62,12 @@ public class QuartzConfiguration {
         factory.setDataSource(dataSource);
         factory.setQuartzProperties(quartzProperties());
         factory.setOverwriteExistingJobs(true);
-        boolean schedulerShouldStart = appModeProperties.schedulerShouldStart();
-        factory.setAutoStartup(schedulerShouldStart);
+        boolean schedulerEnabled = appModeProperties.isSchedulerEnabled();
+        factory.setAutoStartup(schedulerEnabled);
 
-        if (!schedulerShouldStart) {
+        if (!schedulerEnabled) {
             try (LogDetails ignored = LogDetails.open()
-                    .with("mode", String.valueOf(appModeProperties.getMode()))
-                    .with("scheduler_enabled", appModeProperties.isSchedulerEnabled())) {
+                    .with("scheduler_enabled", false)) {
                 log.warn("Quartz scheduler startup disabled, nothing to run");
             }
             return factory;
@@ -80,20 +79,14 @@ public class QuartzConfiguration {
         jobFactory.setApplicationContext(applicationContext);
         factory.setJobFactory(jobFactory);
 
-        if (!appModeProperties.ingestionActive()) {
-            // MASSIVE_SEARCH-only: start the scheduler with no ingestion job/trigger. The scanner is
-            // added afterwards by MassiveSearchSchedulerConfiguration.
-            try (LogDetails ignored = LogDetails.open()
-                    .with("mode", String.valueOf(appModeProperties.getMode()))
-                    .with("ingestion_jobs", false)) {
-                log.info("Quartz scheduler starting");
-            }
-            return factory;
-        }
-
+        // NESSUNA USCITA ANTICIPATA quando l'ingestione e' spenta, ed e' la correzione che conta.
+        // Prima si tornava qui senza registrare nulla, quindi spegnere l'ingestione portava via
+        // anche i cinque job di manutenzione e l'arricchimento delle anagrafiche — compreso il job
+        // che pota STG_INGEST_ERROR, cioe' esattamente cio' che serve quando si spegne l'ingestione
+        // per fare spazio. I tre gruppi sono ora indipendenti e ciascuno si registra per conto suo.
         try (LogDetails ignored = LogDetails.open()
-                .with("mode", String.valueOf(appModeProperties.getMode()))
-                .with("ingestion_jobs", true)) {
+                .with("ingestion_jobs", appModeProperties.ingestionActive())
+                .with("fdr_jobs", fdrProperties.isEnabled())) {
             log.info("Quartz scheduler starting");
         }
         factory.setJobDetails(buildJobDetails().toArray(new JobDetail[0]));
@@ -118,20 +111,29 @@ public class QuartzConfiguration {
      * configurazione si rompono in silenzio.
      */
     List<JobDetail> buildJobDetails() {
+        // Manutenzione e anagrafiche: registrate SEMPRE, senza alcun interruttore. Nessuna di
+        // queste scrive dato business — quattro cancellano e una esegue ANALYZE — quindi non c'e'
+        // ragione di spegnerle, e spegnerle e' anzi il contrario di cio' che serve quando si ferma
+        // l'ingestione per fare spazio. L'arricchimento delle anagrafiche serve anche a FDR e alla
+        // ricerca massiva, non alla sola ingestione ADX.
         List<JobDetail> jobDetails = new ArrayList<>(List.of(
-                positionImportJobDetail(),
-                positionTokensImportJobDetail(),
-                positionTransfersImportJobDetail(),
-                extraInfoImportJobDetail(),
-                eventsWfImportJobDetail(),
                 anagDescriptionImportJobDetail(),
-                reconciliationJobDetail(),
                 tokenRegistryCleanupJobDetail(),
                 stagingErrorCleanupJobDetail(),
                 batchMetadataCleanupJobDetail(),
                 statisticsRefreshJobDetail(),
                 executionLogCleanupJobDetail()
         ));
+
+        // Ingestione ADX: i soli job che fanno crescere il database.
+        if (appModeProperties.ingestionActive()) {
+            jobDetails.add(positionImportJobDetail());
+            jobDetails.add(positionTokensImportJobDetail());
+            jobDetails.add(positionTransfersImportJobDetail());
+            jobDetails.add(extraInfoImportJobDetail());
+            jobDetails.add(eventsWfImportJobDetail());
+            jobDetails.add(reconciliationJobDetail());
+        }
         // I job FDR sono registrati solo a feature accesa. Un JobDetail durevole senza trigger non
         // farebbe danni di per se', ma resterebbe scritto in QRTZ_JOB_DETAILS su ogni ambiente,
         // facendo sembrare pianificato qualcosa che non lo e'.
@@ -147,13 +149,24 @@ public class QuartzConfiguration {
     /** I trigger attivi, dati gli interruttori e i cron configurati. */
     List<Trigger> buildTriggers() {
         List<Trigger> triggers = new ArrayList<>();
-        addTriggerIfEnabled(triggers, EntityName.POSITION, positionImportJobDetail(), "positionImportTrigger");
-        addTriggerIfEnabled(triggers, EntityName.POSITION_TOKENS, positionTokensImportJobDetail(), "positionTokensImportTrigger");
-        addTriggerIfEnabled(triggers, EntityName.POSITION_TRANSFERS, positionTransfersImportJobDetail(), "positionTransfersImportTrigger");
-        addTriggerIfEnabled(triggers, EntityName.EXTRA_INFO, extraInfoImportJobDetail(), "extraInfoImportTrigger");
-        addTriggerIfEnabled(triggers, EntityName.EVENTS_WF, eventsWfImportJobDetail(), "eventsWfImportTrigger");
+
+        // Ingestione ADX, sotto il proprio interruttore. I singoli `ingestion.<entita>.enabled`
+        // restano dentro addTriggerIfEnabled e sono una taratura fine: questo e' l'interruttore di
+        // gruppo, l'unico esposto dal toggle.
+        if (appModeProperties.ingestionActive()) {
+            addTriggerIfEnabled(triggers, EntityName.POSITION, positionImportJobDetail(), "positionImportTrigger");
+            addTriggerIfEnabled(triggers, EntityName.POSITION_TOKENS, positionTokensImportJobDetail(), "positionTokensImportTrigger");
+            addTriggerIfEnabled(triggers, EntityName.POSITION_TRANSFERS, positionTransfersImportJobDetail(), "positionTransfersImportTrigger");
+            addTriggerIfEnabled(triggers, EntityName.EXTRA_INFO, extraInfoImportJobDetail(), "extraInfoImportTrigger");
+            addTriggerIfEnabled(triggers, EntityName.EVENTS_WF, eventsWfImportJobDetail(), "eventsWfImportTrigger");
+            addTriggerIfEnabled(triggers, EntityName.RECONCILIATION, reconciliationJobDetail(), "reconciliationTrigger");
+        }
+
+        // Da qui in giu' tutto gira sempre: anagrafiche e manutenzione non hanno interruttore di
+        // gruppo. ANAG_DESCRIPTION_REFRESH e' l'unico che resta fra le EntityName pur non essendo
+        // ingestione — riempie le descrizioni dei registri, che servono a FDR e alla ricerca
+        // massiva quanto all'ingestione.
         addTriggerIfEnabled(triggers, EntityName.ANAG_DESCRIPTION_REFRESH, anagDescriptionImportJobDetail(), "anagDescriptionImportTrigger");
-        addTriggerIfEnabled(triggers, EntityName.RECONCILIATION, reconciliationJobDetail(), "reconciliationTrigger");
         addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getTokenRegistryCleanup().isEnabled(),
                 ingestionConfig.getTokenRegistryCleanup().getCron(),
                 tokenRegistryCleanupJobDetail(),

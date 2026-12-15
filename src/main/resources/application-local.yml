@@ -41,9 +41,10 @@
 #      @Component incondizionati, quindi la macchina di sviluppo e' perfettamente in grado di
 #      istanziarli e potrebbe aggiudicarsi l'import di POSITION o EVENTS_WF, leggendo ADX e
 #      scrivendo su dev.
-#   2. SchedulerModeReconciler CANCELLA job dal job store condiviso quando la modalita' lo richiede.
-#      Con app.mode=INGESTOR cancellerebbe massiveSearchExecutionScannerJob DA DEV, e la ricerca
-#      massiva di dev smetterebbe di partire fino al deploy successivo.
+#   2. SchedulerModeReconciler CANCELLA job dal job store condiviso quando un interruttore e' spento.
+#      Con massive-search.scheduler.enabled=false qui cancellerebbe massiveSearchExecutionScannerJob
+#      DA DEV, e la ricerca massiva di dev smetterebbe di partire fino al deploy successivo. Lo
+#      stesso vale per app.ingestion-enabled e fdr.enabled sui rispettivi gruppi.
 #   3. SchedulerFactoryBean ha setOverwriteExistingJobs(true): i JobDetail di dev verrebbero
 #      riscritti con quelli locali.
 #

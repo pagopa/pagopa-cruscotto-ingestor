@@ -117,13 +117,27 @@ application:
     # fermo a 1.0.0 — va indicata a mano, come gia' avveniva per la 2.0.0.
     dbVersion: 2.3.0
 
-# ─── Run mode ──────────────────────────────────────────────────────────────────
-# mode: what runs — INGESTOR | MASSIVE_SEARCH | BOTH (launched one mode at a time).
-# scheduler-enabled: master ON/OFF (stop/restart). When false nothing is scheduled.
-#   Reads SCHEDULER_ENABLED, falling back to the legacy INGESTION_QUARTZ_ENABLED.
+# ─── Interruttori di esecuzione ────────────────────────────────────────────────
+# Tre sottosistemi indipendenti, ognuno col proprio interruttore, piu' una pausa generale:
+#
+#   app.scheduler-enabled              pausa generale: a false non gira NIENTE
+#   app.ingestion-enabled              i job che ingeriscono da ADX e scrivono righe business
+#   fdr.enabled                        i tre job FDR (piu' in basso)
+#   massive-search.scheduler.enabled   lo scanner della ricerca massiva (piu' in basso)
+#
+# Manutenzione e anagrafiche NON hanno interruttore e girano sempre: non scrivono dato business e
+# sul database fanno spazio invece di consumarlo. Erano nel gruppo dell'ingestione, ed e' il motivo
+# per cui spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+#
+# app.mode (APP_MODE: INGESTOR | MASSIVE_SEARCH | BOTH) NON ESISTE PIU'. Accoppiava ingestione e
+# ricerca massiva in un valore solo e trascinava FDR con l'ingestione, quindi «FDR acceso,
+# ingestione spenta» era inesprimibile. Una APP_MODE rimasta nell'ambiente viene ignorata senza
+# errore; il comportamento di default e' identico al vecchio BOTH.
+#
+# scheduler-enabled legge SCHEDULER_ENABLED, con ripiego sulla vecchia INGESTION_QUARTZ_ENABLED.
 app:
-  mode: ${APP_MODE:BOTH}
   scheduler-enabled: ${SCHEDULER_ENABLED:${INGESTION_QUARTZ_ENABLED:true}}
+  ingestion-enabled: ${INGESTION_ENABLED:true}
 
 ingestion:
   database:

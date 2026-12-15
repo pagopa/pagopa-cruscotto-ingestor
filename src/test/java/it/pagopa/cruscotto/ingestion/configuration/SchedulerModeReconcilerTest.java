@@ -1,158 +1,194 @@
 package it.pagopa.cruscotto.ingestion.configuration;
 
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
+import it.pagopa.cruscotto.ingestion.massivesearch.config.MassiveSearchProperties;
 import org.junit.jupiter.api.Test;
 import org.quartz.JobDetail;
 import org.quartz.JobKey;
 import org.quartz.Scheduler;
 import org.quartz.SchedulerException;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Verifies the startup reconciliation that prunes the persistent Quartz job store to match the run
- * mode: ingestion jobs removed in MASSIVE_SEARCH, the scanner removed in INGESTOR, nothing in BOTH,
- * and the store left untouched when the scheduler is disabled.
+ * Verifica la riconciliazione del job store persistente con gli interruttori attivi.
+ *
+ * <p>Il punto dell'intera classe e' l'<strong>indipendenza</strong>: tre sottosistemi, tre
+ * interruttori, e spegnerne uno non deve togliere i job degli altri due. Prima un unico
+ * {@code app.mode} li accoppiava, e i job di manutenzione seguivano la sorte dell'ingestione.</p>
  */
 class SchedulerModeReconcilerTest {
 
     private final Scheduler scheduler = mock(Scheduler.class);
 
-    private SchedulerModeReconciler reconciler(AppRunMode mode, boolean enabled) throws SchedulerException {
-        return reconciler(mode, enabled, true);
-    }
-
-    private SchedulerModeReconciler reconciler(AppRunMode mode, boolean enabled, boolean fdrEnabled)
+    private SchedulerModeReconciler reconciler(boolean schedulerEnabled, boolean ingestion,
+                                               boolean fdr, boolean massiveSearch)
             throws SchedulerException {
         when(scheduler.deleteJob(any())).thenReturn(true);
         AppModeProperties props = new AppModeProperties();
-        props.setMode(mode);
-        props.setSchedulerEnabled(enabled);
-        FdrProperties fdr = new FdrProperties();
-        fdr.setEnabled(fdrEnabled);
-        return new SchedulerModeReconciler(scheduler, props, fdr);
+        props.setSchedulerEnabled(schedulerEnabled);
+        props.setIngestionEnabled(ingestion);
+        FdrProperties fdrProperties = new FdrProperties();
+        fdrProperties.setEnabled(fdr);
+        MassiveSearchProperties massiveSearchProperties = new MassiveSearchProperties();
+        massiveSearchProperties.getScheduler().setEnabled(massiveSearch);
+        return new SchedulerModeReconciler(scheduler, props, fdrProperties, massiveSearchProperties);
     }
 
-    @Test
-    void massiveSearchModeRemovesIngestionJobsButKeepsScanner() throws Exception {
-        reconciler(AppRunMode.MASSIVE_SEARCH, true).afterSingletonsInstantiated();
-
-        for (String name : SchedulerModeReconciler.INGESTION_JOB_NAMES) {
-            verify(scheduler).deleteJob(JobKey.jobKey(name));
-        }
-        verify(scheduler, never()).deleteJob(JobKey.jobKey(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB));
-    }
-
-    @Test
-    void ingestorModeRemovesScannerButKeepsIngestionJobs() throws Exception {
-        reconciler(AppRunMode.INGESTOR, true).afterSingletonsInstantiated();
-
-        verify(scheduler).deleteJob(JobKey.jobKey(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB));
-        for (String name : SchedulerModeReconciler.INGESTION_JOB_NAMES) {
+    private void nonPotati(List<String> nomi) throws SchedulerException {
+        for (String name : nomi) {
             verify(scheduler, never()).deleteJob(JobKey.jobKey(name));
         }
     }
 
+    private void potati(List<String> nomi) throws SchedulerException {
+        for (String name : nomi) {
+            verify(scheduler).deleteJob(JobKey.jobKey(name));
+        }
+    }
+
+    /**
+     * <strong>E' il test che ancora la ragione della modifica.</strong>
+     *
+     * <p>Con tutti e tre gli interruttori spenti i sei job di manutenzione non vengono comunque
+     * toccati. Prima stavano nel gruppo dell'ingestione, quindi spegnere l'ingestione per fare
+     * spazio sul database portava via anche {@code stagingErrorCleanupJob} — cioe' il job che pota
+     * {@code STG_INGEST_ERROR}, la tabella che ha gia' mandato un ambiente in sola lettura. Nessun
+     * errore lo segnalava: i job sparivano dal job store e basta.</p>
+     */
     @Test
-    void bothModePrunesNothing() throws Exception {
-        reconciler(AppRunMode.BOTH, true).afterSingletonsInstantiated();
+    void iJobDiManutenzioneNonVengonoMaiPotati() throws Exception {
+        reconciler(true, false, false, false).afterSingletonsInstantiated();
+
+        nonPotati(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+    }
+
+    @Test
+    void spegnereLIngestioneNonToccaFdrNeLaRicercaMassiva() throws Exception {
+        reconciler(true, false, true, true).afterSingletonsInstantiated();
+
+        potati(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        nonPotati(SchedulerModeReconciler.FDR_JOB_NAMES);
+        nonPotati(List.of(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB));
+    }
+
+    /**
+     * La combinazione che prima era <strong>inesprimibile</strong>: FDR acceso con l'ingestione ADX
+     * spenta. E' quella che serve per lavorare su FDR senza far crescere le tabelle dell'ingestione,
+     * ed e' la ragione per cui {@code fdr.enabled} non dipende piu' da {@code ingestionActive()}.
+     */
+    @Test
+    void fdrPuoRestareAccesoConLIngestioneSpenta() throws Exception {
+        reconciler(true, false, true, true).afterSingletonsInstantiated();
+
+        nonPotati(SchedulerModeReconciler.FDR_JOB_NAMES);
+    }
+
+    @Test
+    void spegnereFdrNonToccaLIngestione() throws Exception {
+        reconciler(true, true, false, true).afterSingletonsInstantiated();
+
+        potati(SchedulerModeReconciler.FDR_JOB_NAMES);
+        nonPotati(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+    }
+
+    /**
+     * Lo scanner e' un JobDetail durevole come gli altri: senza potatura, spegnere la ricerca
+     * massiva lascerebbe il suo trigger a scattare nello store. Il bean non viene piu' creato —
+     * {@code @ConditionalOnProperty} — quindi sarebbe un errore a ogni scatto.
+     */
+    @Test
+    void spegnereLaRicercaMassivaPotaIlSuoScanner() throws Exception {
+        reconciler(true, true, true, false).afterSingletonsInstantiated();
+
+        potati(List.of(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB));
+        nonPotati(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        nonPotati(SchedulerModeReconciler.FDR_JOB_NAMES);
+    }
+
+    @Test
+    void tuttoAccesoNonPotaNiente() throws Exception {
+        reconciler(true, true, true, true).afterSingletonsInstantiated();
 
         verify(scheduler, never()).deleteJob(any());
     }
 
     /**
-     * I job FDR se ne vanno con gli altri dell'ingestion: appartengono a quel lato.
+     * La pausa generale non e' una potatura: il job store resta intatto, cosi' riaccendendo si
+     * ritrova cio' che c'era. Vale anche con tutti gli altri interruttori spenti.
      */
     @Test
-    void massiveSearchModePrunesFdrJobsToo() throws Exception {
-        reconciler(AppRunMode.MASSIVE_SEARCH, true).afterSingletonsInstantiated();
-
-        for (String name : SchedulerModeReconciler.FDR_JOB_NAMES) {
-            verify(scheduler).deleteJob(JobKey.jobKey(name));
-        }
-    }
-
-    /**
-     * Spegnere {@code fdr.enabled} deve togliere i job dal job store, ed e' il caso che gli altri
-     * non coprono.
-     *
-     * <p>Il job store e' persistente e i JobDetail FDR sono durevoli: senza questa potatura, una
-     * volta spenta la feature resterebbero tre job e i loro trigger a scattare contro bean che non
-     * vengono piu' creati. Non un job fermo — un errore a ogni scatto, su un nodo che si crede
-     * senza FDR.
-     */
-    @Test
-    void disablingFdrPrunesItsJobsEvenWhenIngestionIsActive() throws Exception {
-        reconciler(AppRunMode.INGESTOR, true, false).afterSingletonsInstantiated();
-
-        for (String name : SchedulerModeReconciler.FDR_JOB_NAMES) {
-            verify(scheduler).deleteJob(JobKey.jobKey(name));
-        }
-        for (String name : SchedulerModeReconciler.INGESTION_JOB_NAMES) {
-            verify(scheduler, never()).deleteJob(JobKey.jobKey(name));
-        }
-    }
-
-    /** A feature accesa e ingestion attiva nessun job FDR viene toccato. */
-    @Test
-    void enabledFdrKeepsItsJobs() throws Exception {
-        reconciler(AppRunMode.INGESTOR, true, true).afterSingletonsInstantiated();
-
-        for (String name : SchedulerModeReconciler.FDR_JOB_NAMES) {
-            verify(scheduler, never()).deleteJob(JobKey.jobKey(name));
-        }
-    }
-
-    @Test
-    void disabledSchedulerLeavesStoreUntouched() throws Exception {
-        // schedulerShouldStart() is false regardless of mode when the master switch is off.
-        reconciler(AppRunMode.MASSIVE_SEARCH, false).afterSingletonsInstantiated();
+    void laPausaGeneraleLasciaIlJobStoreIntatto() throws Exception {
+        reconciler(false, false, false, false).afterSingletonsInstantiated();
 
         verify(scheduler, never()).deleteJob(any());
     }
 
     /**
-     * La lista di potatura deve coprire <strong>ogni</strong> job di ingestion registrato, e gli altri
-     * test di questa classe non possono accorgersene: iterano sulla lista stessa, quindi un job nuovo
-     * dimenticato li lascia tutti verdi.
-     *
-     * <p>E' gia' successo: {@code statisticsRefreshJob} e' stato aggiunto a {@code QuartzConfiguration}
-     * senza finire qui. Il job store e' persistente, quindi in modalita' MASSIVE_SEARCH il suo trigger
-     * sarebbe sopravvissuto al cambio di modalita' e avrebbe continuato a far partire un ANALYZE su
-     * tutti i padri partizionati — proprio mentre l'ingestor si crede fermo.</p>
-     *
-     * <p>L'insieme atteso e' dedotto per riflessione dai metodi {@code *JobDetail()} di
-     * {@code QuartzConfiguration}, cosi' il test segue l'aggiunta di job futuri senza manutenzione.</p>
+     * I due gruppi non devono sovrapporsi, e non e' pignoleria: un nome in entrambe le liste
+     * significherebbe che un job di manutenzione viene potato insieme all'ingestione — cioe'
+     * esattamente il difetto corretto, reintrodotto da una svista di copia-incolla.
      */
     @Test
-    void thePruneListMustCoverEveryRegisteredIngestionJob() {
-        Set<String> registered = Arrays.stream(QuartzConfiguration.class.getDeclaredMethods())
+    void iGruppiNonSiSovrappongono() {
+        Set<String> intersezione = new HashSet<>(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        intersezione.retainAll(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+
+        assertTrue(intersezione.isEmpty(),
+            "job presenti sia fra quelli dell'ingestione sia fra quelli di manutenzione: " + intersezione);
+
+        List<String> tutti = new ArrayList<>(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        tutti.addAll(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+        tutti.addAll(SchedulerModeReconciler.FDR_JOB_NAMES);
+        assertEquals(tutti.size(), new HashSet<>(tutti).size(), "nomi duplicati fra i gruppi: " + tutti);
+    }
+
+    /**
+     * Ogni job registrato deve appartenere a un gruppo, e gli altri test di questa classe non
+     * possono accorgersene: iterano sulle liste stesse, quindi un job nuovo dimenticato li lascia
+     * tutti verdi.
+     *
+     * <p>E' gia' successo: {@code statisticsRefreshJob} fu aggiunto a {@code QuartzConfiguration}
+     * senza finire qui, e in modalita' MASSIVE_SEARCH il suo trigger sopravviveva al cambio
+     * facendo partire un ANALYZE su tutti i padri partizionati — proprio mentre l'ingestor si
+     * credeva fermo.</p>
+     *
+     * <p><strong>Appartenere al gruppo della manutenzione e' una risposta valida</strong>, e vuol
+     * dire «deliberatamente mai potato». La protezione resta: quello che il test impedisce e' che
+     * un job nuovo non sia classificato <em>affatto</em>.</p>
+     */
+    @Test
+    void ogniJobRegistratoAppartieneAUnGruppo() {
+        Set<String> registrati = Arrays.stream(QuartzConfiguration.class.getDeclaredMethods())
             .filter(m -> JobDetail.class.equals(m.getReturnType()))
             .filter(m -> m.getParameterCount() == 0)
             // Convenzione verificata su tutti i JobDetail: withIdentity("xJob") <- metodo xJobDetail().
             .map(m -> m.getName().replaceAll("Detail$", ""))
             .collect(Collectors.toSet());
 
-        assertFalse(registered.isEmpty(), "nessun JobDetail trovato: convenzione di naming cambiata?");
+        assertFalse(registrati.isEmpty(), "nessun JobDetail trovato: convenzione di naming cambiata?");
 
-        Set<String> covered = new HashSet<>(SchedulerModeReconciler.INGESTION_JOB_NAMES);
-        covered.addAll(SchedulerModeReconciler.FDR_JOB_NAMES);
-        covered.add(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB);
+        Set<String> classificati = new HashSet<>(SchedulerModeReconciler.INGESTION_JOB_NAMES);
+        classificati.addAll(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+        classificati.addAll(SchedulerModeReconciler.FDR_JOB_NAMES);
+        classificati.add(SchedulerModeReconciler.MASSIVE_SEARCH_SCANNER_JOB);
 
-        registered.removeAll(covered);
-        assertTrue(registered.isEmpty(),
-            "job registrati ma mai potati al cambio di modalita': " + registered);
+        registrati.removeAll(classificati);
+        assertTrue(registrati.isEmpty(),
+            "job registrati ma non classificati in alcun gruppo: " + registrati);
     }
 }

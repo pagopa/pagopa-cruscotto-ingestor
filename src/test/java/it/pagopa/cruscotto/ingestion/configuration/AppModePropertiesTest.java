@@ -2,74 +2,60 @@ package it.pagopa.cruscotto.ingestion.configuration;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Verifies the run-mode decision logic (what runs, and whether the scheduler starts) across every
- * combination of {@link AppRunMode} and the master switch.
+ * I due interruttori di {@code app:} e come si combinano.
+ *
+ * <p>Sostituisce la versione che provava le tre modalita' di {@code app.mode}: quel valore unico
+ * accoppiava ingestione e ricerca massiva e trascinava FDR con la prima, ed e' stato sostituito da
+ * interruttori indipendenti.</p>
  */
 class AppModePropertiesTest {
 
-    private AppModeProperties props(AppRunMode mode, boolean enabled) {
+    private AppModeProperties props(boolean schedulerEnabled, boolean ingestionEnabled) {
         AppModeProperties p = new AppModeProperties();
-        p.setMode(mode);
-        p.setSchedulerEnabled(enabled);
+        p.setSchedulerEnabled(schedulerEnabled);
+        p.setIngestionEnabled(ingestionEnabled);
         return p;
     }
 
+    /**
+     * I default devono lasciare acceso tutto, e non e' una preferenza estetica: un ambiente che
+     * non conosce {@code INGESTION_ENABLED} — una vecchia configurazione helm, un deploy di
+     * emergenza — deve comportarsi come prima della modifica, cioe' come il vecchio {@code BOTH}.
+     * Un default spento spegnerebbe l'ingestione in silenzio al primo rilascio.
+     */
     @Test
-    void defaultsAreBothAndEnabled() {
+    void iDefaultLascianoAccesoTutto() {
         AppModeProperties p = new AppModeProperties();
-        assertEquals(AppRunMode.BOTH, p.getMode());
+
         assertTrue(p.isSchedulerEnabled());
+        assertTrue(p.isIngestionEnabled());
         assertTrue(p.ingestionActive());
-        assertTrue(p.massiveSearchActive());
-        assertTrue(p.schedulerShouldStart());
     }
 
     @Test
-    void ingestorModeRunsOnlyIngestion() {
-        AppModeProperties p = props(AppRunMode.INGESTOR, true);
-        assertTrue(p.ingestionActive());
-        assertFalse(p.massiveSearchActive());
-        assertTrue(p.schedulerShouldStart());
+    void conEntrambiAccesiLIngestioneEAttiva() {
+        assertTrue(props(true, true).ingestionActive());
     }
 
     @Test
-    void massiveSearchModeRunsOnlyScanner() {
-        AppModeProperties p = props(AppRunMode.MASSIVE_SEARCH, true);
+    void spegnereLaSolaIngestioneNonFermaLoScheduler() {
+        AppModeProperties p = props(true, false);
+
         assertFalse(p.ingestionActive());
-        assertTrue(p.massiveSearchActive());
-        assertTrue(p.schedulerShouldStart());
+        // Lo scheduler resta acceso: devono continuare a girare manutenzione, anagrafiche, FDR e
+        // ricerca massiva. E' la differenza con il vecchio modello, dove togliere l'ingestione
+        // poteva lasciare lo scheduler senza nulla da fare e quindi fermo.
+        assertTrue(p.isSchedulerEnabled());
     }
 
+    /** La pausa generale vince su tutto: non esiste ingestione attiva a scheduler spento. */
     @Test
-    void bothModeRunsEverything() {
-        AppModeProperties p = props(AppRunMode.BOTH, true);
-        assertTrue(p.ingestionActive());
-        assertTrue(p.massiveSearchActive());
-        assertTrue(p.schedulerShouldStart());
-    }
-
-    @Test
-    void masterSwitchOffPausesEverythingInEveryMode() {
-        for (AppRunMode mode : AppRunMode.values()) {
-            AppModeProperties p = props(mode, false);
-            assertFalse(p.ingestionActive(), mode.name());
-            assertFalse(p.massiveSearchActive(), mode.name());
-            assertFalse(p.schedulerShouldStart(), mode.name());
-        }
-    }
-
-    @Test
-    void enumMembership() {
-        assertTrue(AppRunMode.INGESTOR.includesIngestor());
-        assertFalse(AppRunMode.INGESTOR.includesMassiveSearch());
-        assertFalse(AppRunMode.MASSIVE_SEARCH.includesIngestor());
-        assertTrue(AppRunMode.MASSIVE_SEARCH.includesMassiveSearch());
-        assertTrue(AppRunMode.BOTH.includesIngestor());
-        assertTrue(AppRunMode.BOTH.includesMassiveSearch());
+    void laPausaGeneraleVinceSullInterruttoreDiGruppo() {
+        assertFalse(props(false, true).ingestionActive());
+        assertFalse(props(false, false).ingestionActive());
     }
 }
