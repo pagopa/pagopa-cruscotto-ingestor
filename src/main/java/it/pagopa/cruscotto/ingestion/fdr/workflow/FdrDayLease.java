@@ -59,8 +59,14 @@ public record FdrDayLease(long batchId,
      * <p><strong>Copre il dataset concluso intero, non quello fermatosi a meta'.</strong> Un
      * dataset in {@link FdrProcessingStatus#WAITING_RETRY} o {@link FdrProcessingStatus#FAILED}
      * puo' avere righe gia' committate — i file si scrivono uno dopo l'altro in transazioni
-     * proprie — e qui risulta <em>non</em> gia' fatto, quindi viene rielaborato dal primo file.
-     * E' un rischio di duplicazione noto e aperto: vedi {@link FdrProcessingStatus#isSettled()}.
+     * proprie — e qui risulta <em>non</em> gia' fatto, quindi arriverebbe all'elaborazione.
+     *
+     * <p>Non e' pero' il controllo che impedisce la duplicazione, e non va caricato di quel
+     * compito: a fermare il dataset fermatosi a meta' e' la guardia sulla tabella business, in
+     * {@code FdrDayProcessor#processDataset}, che chiede se la giornata ha gia' righe e in quel
+     * caso rifiuta con {@code PARTIAL_DATA_PRESENT}. Questo metodo risponde a una domanda diversa
+     * — «e' gia' stato fatto bene?» — e la risposta corretta per un dataset a meta' e' <em>no</em>.
+     * Vedi {@link FdrProcessingStatus#isSettled()} per il perche' le due domande non coincidono.
      */
     public boolean wasAlreadyDone(FdrDataset dataset) {
         FdrProcessingStatus status = previousStatus.get(dataset);

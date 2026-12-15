@@ -25,10 +25,22 @@ public final class FdrEventType {
     /** Nessun file del dataset dopo una discovery riuscita. */
     public static final String DATASET_MISSING = "DATASET_MISSING";
 
-    /** Il troncamento autorizzato di CAUSALE, aggregato per dataset e giornata. */
-
     /** Un file illeggibile: archivio corrotto, codifica non valida, header incoerente. */
     public static final String FILE_STRUCTURAL_ERROR = "FILE_STRUCTURAL_ERROR";
+
+    /**
+     * Il dataset ha gia' righe in banca dati per questa giornata, e la ripresa si e' fermata.
+     *
+     * <p>Non e' un guasto della sorgente ne' un guasto nostro: e' il rifiuto deliberato di
+     * riscrivere un dataset che un tentativo precedente aveva lasciato a meta'. La scrittura e' un
+     * INSERT fedele, quindi rileggerlo dal primo file ne <strong>duplicherebbe</strong> le righe
+     * gia' committate, e nessun contatore lo segnalerebbe.
+     *
+     * <p>Terminale e <strong>senza</strong> nuovo tentativo: ritentare ritroverebbe le stesse
+     * righe. Si esce con una REINGESTION, che svuota le due partizioni prima di riscrivere — cioe'
+     * con una decisione presa da qualcuno, che e' il punto.
+     */
+    public static final String PARTIAL_DATA_PRESENT = "PARTIAL_DATA_PRESENT";
 
     /** Righe scartate in lettura o rifiutate dal database, riassunte per file. */
     public static final String ROWS_DISCARDED = "ROWS_DISCARDED";

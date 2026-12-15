@@ -42,7 +42,7 @@ public enum FdrProcessingStatus {
      * La discovery è riuscita e del dataset non c'è alcun file.
      *
      * <p>Distinto da {@link #FAILED} perché la causa è fuori da qui — il file non è stato
-     * pubblicato — e distinto da {@link #WAITING_RETRY} perché ritentare fra un'ora non lo fa
+     * pubblicato — e distinto da {@link #WAITING_RETRY} perché ritentare più tardi non lo fa
      * comparire. È una segnalazione, non un guasto.
      */
     MISSING,
@@ -82,10 +82,19 @@ public enum FdrProcessingStatus {
      * sono già committati, perché ogni file si scrive in transazioni limitate per conto suo. Lo
      * stesso vale per {@link #WAITING_RETRY}.
      *
-     * <p>Conseguenza, <strong>aperta e non risolta</strong>: riprendere un dataset che si è fermato
-     * a metà ne <em>duplica</em> le righe già scritte, perché la scrittura è un INSERT fedele e
-     * {@code FdrDayScope.RESUME} non è un checkpoint di file. La granularità del dataset è sicura
-     * solo quando il dataset è intero. Vedi l'handover FDR.
+     * <p>Conseguenza: <strong>né questo metodo né {@link #isTerminalSuccess()} bastano a evitare
+     * una duplicazione</strong>, perché {@code FdrDayScope.RESUME} non è un checkpoint di file e
+     * la granularità del dataset è sicura solo quando il dataset è intero. A coprire il buco è una
+     * <em>terza</em> domanda, posta alla tabella business e non allo stato: la guardia in
+     * {@code FdrDayProcessor#processDataset} chiede se la giornata ha già righe di quel dataset e,
+     * se le ha, rifiuta con {@code PARTIAL_DATA_PRESENT} senza riscrivere nulla. Lo stato dopo un
+     * crash può essere indietro; la tabella no, ed è l'unica testimone onesta.
+     *
+     * <p>Le tre domande restano distinte, e confonderle è il modo naturale di riaprire il
+     * problema: <em>«ci sta lavorando qualcuno?»</em> governa il claim ed è questo metodo;
+     * <em>«è già stato fatto bene?»</em> governa il salto di RESUME ed è
+     * {@link #isTerminalSuccess()}; <em>«ci sono già righe?»</em> governa il rifiuto e la risponde
+     * soltanto il database.
      */
     public boolean isSettled() {
         return isTerminalSuccess() || this == FAILED || this == MISSING;

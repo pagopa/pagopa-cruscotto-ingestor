@@ -10,6 +10,7 @@ import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReader;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrRowMapper;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrRowRejection;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrPersistenceException;
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrPartitionGuard;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrRowWriter;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrTruncationSummary;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrWriteResult;
@@ -67,6 +68,9 @@ class FdrDayProcessorTest {
     private static final LocalDate DAY = LocalDate.of(2026, 9, 15);
     private static final Instant NOW = Instant.parse("2026-11-18T10:00:00Z");
 
+    /** L'intervallo di retry come lo porta la configurazione, mai un valore scritto qui. */
+    private static final Duration INTERVALLO_RETRY = new FdrProperties().getRetry().getInterval();
+
     private final FdrBlobDiscoveryService discovery = mock(FdrBlobDiscoveryService.class);
     private final FdrBlobContentReader contentReader = mock(FdrBlobContentReader.class);
     private final FdrFileReader fileReader = mock(FdrFileReader.class);
@@ -79,12 +83,17 @@ class FdrDayProcessorTest {
     private final FdrIngestionFileRepository fileRepository =
             mock(FdrIngestionFileRepository.class);
 
+    private final FdrPartitionGuard partitionGuard = mock(FdrPartitionGuard.class);
+
     private FdrDayProcessor processor;
 
     @BeforeEach
     void setUp() {
         processor = newProcessor(5);
         when(statusRepository.find(anyLong(), any(), any())).thenReturn(Optional.empty());
+        // Giornata vergine per default: e' il caso normale, e i test che vogliono il rifiuto
+        // sulla ripresa parziale lo stubbano da se'.
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(false);
         // La chiusura e' permissiva di default: qui si verificano le decisioni di giornata, non il
         // possesso, che ha i suoi test in FdrDayOwnershipTest e FdrTransactionalFencingTest. I
         // test che vogliono la perdita del lease la stubbano da se'.
@@ -101,7 +110,7 @@ class FdrDayProcessorTest {
         FdrProperties properties = new FdrProperties();
         properties.getRetry().setMaxAttempts(maxAttempts);
         return new FdrDayProcessor(discovery, contentReader, fileReader, rowWriter,
-                statusRepository, eventRepository, ownership, fileRepository,
+                statusRepository, eventRepository, ownership, fileRepository, partitionGuard,
                 new FdrRetryPolicy(properties), clock);
     }
 
@@ -180,7 +189,7 @@ class FdrDayProcessorTest {
         // Il tempo passa oltre l'intervallo del battito, cosi' il rinnovo scatta davvero, e dice
         // che la giornata non e' piu' nostra.
         processor = new FdrDayProcessor(discovery, contentReader, fileReader, rowWriter,
-                statusRepository, eventRepository, ownership, fileRepository,
+                statusRepository, eventRepository, ownership, fileRepository, partitionGuard,
                 new FdrRetryPolicy(new FdrProperties()),
                 Clock.fixed(NOW.plusSeconds(60), ZoneOffset.UTC));
         when(ownership.renew(any(), any())).thenReturn(false);
@@ -558,8 +567,11 @@ class FdrDayProcessorTest {
         FdrDayResult day = processor.process(lease(), FdrDayScope.RESUME);
 
         assertThat(day.status()).isEqualTo(FdrProcessingStatus.WAITING_RETRY);
+        // L'intervallo si legge dalla configurazione e non si cabla: una decisione del cliente
+        // non va fissata in un'asserzione, o cambiarla significa cambiare anche i test che la
+        // descrivono.
         verify(statusRepository, times(2)).complete(anyLong(), any(), eq(NOW),
-                eq(NOW.plusSeconds(3600)));
+                eq(NOW.plus(INTERVALLO_RETRY)));
     }
 
     /**
@@ -604,7 +616,7 @@ class FdrDayProcessorTest {
         Instant fine = NOW.plus(lavoro);
         assertThat(day.status()).isEqualTo(FdrProcessingStatus.WAITING_RETRY);
         verify(statusRepository, times(2)).complete(anyLong(), any(), eq(fine),
-                eq(fine.plusSeconds(3600)));
+                eq(fine.plus(INTERVALLO_RETRY)));
         // L'asserzione che morde davvero: il prossimo tentativo deve stare nel futuro rispetto
         // alla fine del lavoro. Col difetto varrebbe NOW+1h, cioe' tre ore prima della chiusura.
         verify(statusRepository, never()).complete(anyLong(), any(), any(),
@@ -1004,6 +1016,299 @@ class FdrDayProcessorTest {
 
         
         verify(statusRepository, times(2)).complete(anyLong(), any(), any(), any());
+    }
+
+    // ─── Ripresa parziale: il dataset gia' popolato non si rielabora ─────────────
+
+    /**
+     * Lo scenario che fa duplicare: il file k fallisce dopo che i primi k-1 sono committati.
+     *
+     * <p>Non si misura X=N, che non vedrebbe nulla — i contatori del nuovo tentativo combaciano
+     * fra loro perche' descrivono l'elaborazione, non la tabella. Si misura cio' che conta
+     * davvero: <strong>nessun blob viene scritto due volte</strong> fra i due tentativi. La
+     * scrittura FDR e' un INSERT fedele, quindi un blob riaperto e' una duplicazione, riga per
+     * riga.
+     */
+    @Test
+    void unaRipresaNonRiscriveUnDatasetCheHaGiaRigheInBancaDati() {
+        List<FdrBlobFile> cinque = List.of(file(FdrDataset.IUV_RENDICONTATI, 1),
+                file(FdrDataset.IUV_RENDICONTATI, 2), file(FdrDataset.IUV_RENDICONTATI, 3),
+                file(FdrDataset.IUV_RENDICONTATI, 4), file(FdrDataset.IUV_RENDICONTATI, 5));
+        givenDiscovery(List.of(file(FdrDataset.FLUSSI_RENDICONTAZIONE)), cinque);
+        when(fileReader.read(any(), any(), any(FdrRowMapper.class), any(FdrBatchHandler.class)))
+                .thenReturn(read(100, 100, 0));
+
+        // --- tentativo 1: il terzo file non si scarica. I primi due sono gia' committati. ---
+        List<String> scritti = new java.util.ArrayList<>();
+        when(rowWriter.openSession(any(FdrBlobFile.class), any(), any()))
+                .thenAnswer(invocation -> {
+                    scritti.add(((FdrBlobFile) invocation.getArgument(0)).blobName());
+                    return session(write(100, 0, FdrTruncationSummary.none()));
+                });
+        when(contentReader.open(any())).thenAnswer(invocation -> {
+            FdrBlobFile aperto = invocation.getArgument(0);
+            if (aperto.blobName().endsWith("-3.csv.gz")) {
+                throw new FdrStorageException(FdrStorageException.Kind.DOWNLOAD_FAILED,
+                        "azure timeout", null);
+            }
+            return new ByteArrayInputStream(new byte[0]);
+        });
+
+        FdrDayResult primo = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(primo.datasets().get(FdrDataset.IUV_RENDICONTATI).status())
+                .isEqualTo(FdrProcessingStatus.WAITING_RETRY);
+        assertThat(scritti).containsExactly(
+                "20260915/FLUSSI_RENDICONTAZIONE_20260915-1.csv.gz",
+                "20260915/IUV_RENDICONTATI_20260915-1.csv.gz",
+                "20260915/IUV_RENDICONTATI_20260915-2.csv.gz");
+
+        // --- tentativo 2: la giornata ha gia' righe di entrambi i dataset. ---
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        FdrDayResult secondo = processor.process(
+                lease(FdrProcessingStatus.COMPLETED, FdrProcessingStatus.WAITING_RETRY),
+                FdrDayScope.RESUME);
+
+        // FLUSSI era concluso: RESUME lo salta e basta. IUV era a meta': ci si ferma.
+        assertThat(secondo.datasets().get(FdrDataset.IUV_RENDICONTATI).status())
+                .isEqualTo(FdrProcessingStatus.FAILED);
+        assertThat(secondo.datasets().get(FdrDataset.IUV_RENDICONTATI).errorCode())
+                .isEqualTo("PARTIAL_DATA_PRESENT");
+        // Col difetto qui ci sarebbero tutti e cinque gli IUV, cioe' il primo e il secondo file
+        // scritti una seconda volta.
+        assertThat(scritti).doesNotHaveDuplicates();
+    }
+
+    /** La giornata gia' popolata non riceve un orario: ritentare ritroverebbe le stesse righe. */
+    @Test
+    void ilRifiutoPerDatiGiaPresentiNonProgrammaUnAltroTentativo() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        verify(statusRepository, times(2)).complete(anyLong(), any(), any(), isNull());
+        verifyNoRetryScheduled();
+        verify(eventRepository, times(2)).record(anyLong(), any(), eq(DAY), any(), isNull(),
+                eq(FdrEventType.PARTIAL_DATA_PRESENT), eq(FdrEventType.ERROR),
+                eq("PARTIAL_DATA_PRESENT"), anyString(), anyString(), any());
+    }
+
+    /**
+     * I dati che ci sono non vengono toccati: il rifiuto e' un non-fare, non una pulizia.
+     *
+     * <p>Il cliente vuole poter consultare anche una giornata parziale, quindi la cosa peggiore
+     * sarebbe «rimedio» cancellando. A dire che quei dati sono incompleti e' lo stato del dataset.
+     */
+    @Test
+    void ilRifiutoNonApreFileENonScriveNulla() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        processor.process(lease(), FdrDayScope.RESUME);
+
+        verify(contentReader, never()).open(any());
+        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any(), any());
+        verify(fileRepository, never()).begin(anyLong(), any(), any(), anyInt(), any());
+    }
+
+    /**
+     * Un guasto NON ritentabile dopo qualche file, e poi un BOOTSTRAP sulla stessa giornata.
+     *
+     * <p>{@code FAILED} non e' prova di assenza di righe: {@code failedOrRetryable} lo restituisce
+     * con i contatori dei file gia' scritti. E {@code alreadyIngestedElsewhere} guarda i soli
+     * terminali <em>positivi</em>, quindi un BOOTSTRAP successivo non lo salterebbe.
+     */
+    @Test
+    void unBootstrapSuUnaGiornataFallitaConRigheParzialiNonLaRiscrive() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        FdrDayResult result = processor.process(
+                lease(FdrProcessingStatus.FAILED, FdrProcessingStatus.FAILED),
+                FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> d.status() == FdrProcessingStatus.FAILED
+                        && "PARTIAL_DATA_PRESENT".equals(d.errorCode()));
+        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any(), any());
+    }
+
+    /**
+     * Una giornata abbandonata su {@code PROCESSING} con dati parziali: ripresa sicura.
+     *
+     * <p>E' la seconda porta d'ingresso al difetto, e non passa dal poller dei retry ma dal
+     * recupero delle giornate col lease scaduto. Deve finire come la prima.
+     */
+    @Test
+    void unaGiornataAbbandonataAMetaNonVieneRiscrittaDalRecupero() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        FdrDayResult result = processor.process(
+                lease(FdrProcessingStatus.PROCESSING, FdrProcessingStatus.PROCESSING),
+                FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> "PARTIAL_DATA_PRESENT".equals(d.errorCode()));
+        verify(rowWriter, never()).openSession(any(FdrBlobFile.class), any(), any());
+    }
+
+    /**
+     * Il controllo e' <strong>per dataset</strong>, e non puo' essere di giornata.
+     *
+     * <p>Una giornata puo' avere i FLUSSI conclusi e gli IUV mai partiti: le righe dei FLUSSI non
+     * dicono niente sugli IUV. Trattarla come un blocco lascerebbe gli IUV mancanti per sempre.
+     */
+    @Test
+    void leRigheDiUnDatasetNonFermanoLAltro() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(10, 10, 0), write(10, 0, FdrTruncationSummary.none()));
+        when(partitionGuard.hasRowsFor(eq(FdrDataset.FLUSSI_RENDICONTAZIONE), any()))
+                .thenReturn(true);
+        when(partitionGuard.hasRowsFor(eq(FdrDataset.IUV_RENDICONTATI), any())).thenReturn(false);
+
+        FdrDayResult result = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(result.datasets().get(FdrDataset.FLUSSI_RENDICONTAZIONE).errorCode())
+                .isEqualTo("PARTIAL_DATA_PRESENT");
+        assertThat(result.datasets().get(FdrDataset.IUV_RENDICONTATI).status())
+                .isEqualTo(FdrProcessingStatus.COMPLETED);
+    }
+
+    /**
+     * La REINGESTION continua a ricostruire entrambi i dataset.
+     *
+     * <p>Qui le due partizioni sono appena state svuotate dal dual TRUNCATE, quindi il controllo
+     * passa da se': non serve nessuna esenzione di scope, e averne una sarebbe peggio — un domani
+     * il truncate potrebbe fallire o cambiare forma, e un'esenzione cieca riscriverebbe sopra.
+     */
+    @Test
+    void laReingestionRicostruisceEntrambiIDatasetDopoIlTruncate() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(10, 10, 0), write(10, 0, FdrTruncationSummary.none()));
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(false);
+
+        FdrDayResult result = processor.process(
+                lease(FdrProcessingStatus.COMPLETED, FdrProcessingStatus.COMPLETED),
+                FdrDayScope.REBUILD);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> d.status() == FdrProcessingStatus.COMPLETED);
+        verify(rowWriter, times(2)).openSession(any(FdrBlobFile.class), any(), any());
+    }
+
+    /**
+     * Il controllo chiede alla <strong>tabella</strong>, non allo stato.
+     *
+     * <p>Dopo un crash lo stato e i contatori possono essere indietro — e' esattamente il caso in
+     * cui servono — quindi usarli come prova di assenza sarebbe circolare. Qui lo stato dice
+     * {@code PENDING}, cioe' «mai cominciata», e le righe ci sono comunque.
+     */
+    @Test
+    void laProvaDellAssenzaVieneDallaTabellaNonDalloStato() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        FdrDayResult result = processor.process(
+                lease(FdrProcessingStatus.PENDING, FdrProcessingStatus.PENDING),
+                FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> "PARTIAL_DATA_PRESENT".equals(d.errorCode()));
+    }
+
+    /**
+     * Se il controllo stesso non riesce, la giornata resta ritentabile e non sfugge.
+     *
+     * <p>La guardia e' un'interrogazione al database come quelle che seguono, quindi un
+     * {@code DataAccessException} deve finire in {@code WAITING_RETRY} come qualunque altro guasto
+     * tecnico. Il punto non e' il codice d'errore ma <strong>dove</strong> il controllo e'
+     * scritto: fuori dal {@code try} la stessa connessione caduta uscirebbe da {@code process()}
+     * senza scrivere alcun esito, lasciando il dataset in {@code PROCESSING} e la giornata
+     * recuperabile solo alla scadenza del lease — cioe' due esiti diversi per lo stesso guasto, a
+     * seconda del momento in cui capita.
+     */
+    @Test
+    void unGuastoDelControlloNonSfuggeELasciaLaGiornataRitentabile() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any()))
+                .thenThrow(new org.springframework.dao.DataAccessResourceFailureException(
+                        "connection closed"));
+
+        FdrDayResult result = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> d.status() == FdrProcessingStatus.WAITING_RETRY);
+        verify(statusRepository, times(2)).complete(anyLong(), any(), eq(NOW),
+                eq(NOW.plus(INTERVALLO_RETRY)));
+    }
+
+    /**
+     * Un dataset senza file resta {@code MISSING}, anche se la giornata ha righe.
+     *
+     * <p>L'ordine dei due controlli non e' indifferente: senza file non si scrive niente, quindi
+     * non si puo' duplicare niente, e {@code MISSING} dice molto di piu' — i file sono spariti dal
+     * blob — di un generico rifiuto.
+     */
+    @Test
+    void ilDatasetSenzaFileRestaMissingAncheConRigheGiaPresenti() {
+        givenDiscovery(List.of(), List.of(file(FdrDataset.IUV_RENDICONTATI)));
+        givenSessions();
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(true);
+
+        FdrDayResult result = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(result.datasets().get(FdrDataset.FLUSSI_RENDICONTAZIONE).status())
+                .isEqualTo(FdrProcessingStatus.MISSING);
+    }
+
+    /**
+     * Il retry automatico continua a funzionare quando non c'e' niente da duplicare.
+     *
+     * <p>E' la meta' che si rischia di perdere correggendo D3, ed e' la meta' che serve tutti i
+     * giorni: un guasto sul <em>primo</em> file non lascia righe, quindi la ripresa e' sicura e
+     * deve restare automatica. Il rifiuto riguarda solo il dataset scritto a meta' — che e' una
+     * condizione rara — non il guasto transitorio, che e' la norma.
+     */
+    @Test
+    void unGuastoSenzaRigheScritteRestaRitentabileAutomaticamente() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenSessions();
+        when(contentReader.open(any())).thenThrow(new FdrStorageException(
+                FdrStorageException.Kind.DOWNLOAD_FAILED, "azure timeout", null));
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(false);
+
+        FdrDayResult result = processor.process(
+                lease(FdrProcessingStatus.WAITING_RETRY, FdrProcessingStatus.WAITING_RETRY),
+                FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> d.status() == FdrProcessingStatus.WAITING_RETRY);
+        verify(statusRepository, times(2)).complete(anyLong(), any(), eq(NOW),
+                eq(NOW.plus(INTERVALLO_RETRY)));
+    }
+
+    /** Il caso normale non paga nulla: giornata vergine, si elabora come sempre. */
+    @Test
+    void unaGiornataVergineVieneElaborataNormalmente() {
+        givenDiscovery(file(FdrDataset.FLUSSI_RENDICONTAZIONE), file(FdrDataset.IUV_RENDICONTATI));
+        givenFile(read(10, 10, 0), write(10, 0, FdrTruncationSummary.none()));
+
+        FdrDayResult result = processor.process(lease(), FdrDayScope.RESUME);
+
+        assertThat(result.datasets().values())
+                .allMatch(d -> d.status() == FdrProcessingStatus.COMPLETED);
+        // Una sola domanda per dataset, non una per file: e' un controllo di dataset.
+        verify(partitionGuard, times(1)).hasRowsFor(eq(FdrDataset.FLUSSI_RENDICONTAZIONE), eq(DAY));
+        verify(partitionGuard, times(1)).hasRowsFor(eq(FdrDataset.IUV_RENDICONTATI), eq(DAY));
     }
 
     // ─── Impalcatura ─────────────────────────────────────────────────────────────

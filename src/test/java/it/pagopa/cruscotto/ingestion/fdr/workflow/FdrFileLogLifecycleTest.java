@@ -8,6 +8,7 @@ import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileFormatException;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReadResult;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReader;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrRowMapper;
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrPartitionGuard;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrRowWriter;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrTruncationSummary;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrWriteProgress;
@@ -81,6 +82,8 @@ class FdrFileLogLifecycleTest {
     private final FdrIngestionFileRepository fileRepository =
             mock(FdrIngestionFileRepository.class);
 
+    private final FdrPartitionGuard partitionGuard = mock(FdrPartitionGuard.class);
+
     private FdrDayProcessor processor;
 
     /** Lo stesso possesso, a un tentativo scelto. */
@@ -105,8 +108,10 @@ class FdrFileLogLifecycleTest {
     void setUp() {
         FdrProperties properties = new FdrProperties();
         processor = new FdrDayProcessor(discovery, contentReader, fileReader, rowWriter,
-                statusRepository, eventRepository, ownership, fileRepository,
+                statusRepository, eventRepository, ownership, fileRepository, partitionGuard,
                 new FdrRetryPolicy(properties), Clock.fixed(NOW, ZoneOffset.UTC));
+        // Giornata vergine: e' il caso normale, ed e' quello che questi test descrivono.
+        when(partitionGuard.hasRowsFor(any(), any())).thenReturn(false);
 
         when(statusRepository.find(anyLong(), any(), any())).thenReturn(Optional.empty());
         when(fileRepository.begin(anyLong(), any(), any(), anyInt(), any())).thenReturn(50L);

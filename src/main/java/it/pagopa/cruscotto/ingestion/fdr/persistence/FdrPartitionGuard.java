@@ -62,6 +62,40 @@ public class FdrPartitionGuard {
         }
     }
 
+    /**
+     * Whether the day already holds business rows of this dataset.
+     *
+     * <p>This is the one question that tells a safe resume from a duplicating one. FDR writes with
+     * a faithful INSERT — no upsert, no deduplication — and a dataset is committed
+     * <strong>file by file</strong>, so a run that stops on the seventh of eleven files leaves the
+     * first six in the database. Re-reading that dataset from its first file does not update those
+     * rows, it writes them again, and <em>no counter says so</em>: X and N of the new attempt
+     * agree with each other because they describe the processing, not the table. The table itself
+     * is the only honest witness, which is why this asks it instead of trusting
+     * {@code FDR_INGESTION_STATUS} or {@code FDR_INGESTION_FILE} — both can be stale after a crash,
+     * precisely in the case that matters.
+     *
+     * <p>The query goes through the <strong>parent</strong> table with the day as a predicate, not
+     * through the named partition, and that is deliberate twice over: partition pruning makes it
+     * as cheap either way, and the parent also covers the DEFAULT partition — rows that landed
+     * there count as present, because a reingestion's {@code TRUNCATE} of the explicit partition
+     * would not remove them either.
+     *
+     * <p>Cost is one bounded lookup per dataset and day: {@code LIMIT 1} stops at the first row, so
+     * it never scans a partition that holds millions.
+     *
+     * <p><strong>A read alone would be a race</strong>, and it is not one here only because of what
+     * surrounds it: the day is owned, and every business write is fenced inside its own transaction.
+     * A worker that took over after this check cannot slip rows in behind us — our next write is
+     * refused — and a worker that took over before it sees those rows and refuses in turn. The
+     * check is therefore safe <em>given</em> the lease, never on its own.
+     */
+    public boolean hasRowsFor(FdrDataset dataset, LocalDate day) {
+        String sql = "SELECT 1 FROM " + schema + "." + tableName(dataset)
+                + " WHERE DATE_INSERTED = ? LIMIT 1";
+        return !jdbcTemplate.queryForList(sql, Integer.class, java.sql.Date.valueOf(day)).isEmpty();
+    }
+
     /** {@code FDR_FLUSSI_RENDICONTAZIONE} + {@code _20260915}, as the changeSet names them. */
     public static String partitionName(FdrDataset dataset, LocalDate day) {
         return tableName(dataset) + "_" + FdrBlobNameParser.DAY_FORMAT.format(day);

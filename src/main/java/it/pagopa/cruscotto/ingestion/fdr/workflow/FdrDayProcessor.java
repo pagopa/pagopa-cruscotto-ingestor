@@ -5,6 +5,7 @@ import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReadResult;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrFileReader;
 import it.pagopa.cruscotto.ingestion.fdr.file.FdrRowMapper;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrAnagUnresolvedSummary;
+import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrPartitionGuard;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrRowWriter;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrLeaseLostException;
 import it.pagopa.cruscotto.ingestion.fdr.persistence.FdrWriteResult;
@@ -68,6 +69,7 @@ public class FdrDayProcessor {
     private final FdrIngestionEventRepository eventRepository;
     private final FdrDayOwnership ownership;
     private final FdrIngestionFileRepository fileRepository;
+    private final FdrPartitionGuard partitionGuard;
     private final FdrRetryPolicy retryPolicy;
     private final Clock clock;
 
@@ -90,9 +92,11 @@ public class FdrDayProcessor {
                            FdrIngestionEventRepository eventRepository,
                            FdrDayOwnership ownership,
                            FdrIngestionFileRepository fileRepository,
+                           FdrPartitionGuard partitionGuard,
                            FdrRetryPolicy retryPolicy) {
         this(discoveryService, contentReader, fileReader, rowWriter, statusRepository,
-                eventRepository, ownership, fileRepository, retryPolicy, Clock.systemUTC());
+                eventRepository, ownership, fileRepository, partitionGuard, retryPolicy,
+                Clock.systemUTC());
     }
 
     /**
@@ -103,8 +107,8 @@ public class FdrDayProcessor {
                     FdrFileReader fileReader, FdrRowWriter rowWriter,
                     FdrIngestionStatusRepository statusRepository,
                     FdrIngestionEventRepository eventRepository, FdrDayOwnership ownership,
-                    FdrIngestionFileRepository fileRepository, FdrRetryPolicy retryPolicy,
-                    Clock clock) {
+                    FdrIngestionFileRepository fileRepository, FdrPartitionGuard partitionGuard,
+                    FdrRetryPolicy retryPolicy, Clock clock) {
         this.discoveryService = discoveryService;
         this.contentReader = contentReader;
         this.fileReader = fileReader;
@@ -113,6 +117,7 @@ public class FdrDayProcessor {
         this.eventRepository = eventRepository;
         this.ownership = ownership;
         this.fileRepository = fileRepository;
+        this.partitionGuard = partitionGuard;
         this.retryPolicy = retryPolicy;
         this.clock = clock;
     }
@@ -315,6 +320,21 @@ public class FdrDayProcessor {
 
         DatasetTotals totals = new DatasetTotals();
         try {
+            // DOPO il ramo dei file mancanti, e non prima: senza file non si scrive niente, quindi
+            // non si puo' duplicare niente, e MISSING dice molto di piu' di un rifiuto.
+            //
+            // DENTRO il try, e non sopra, perche' questa e' un'interrogazione al database come
+            // quelle che seguono: se PostgreSQL non risponde deve finire in WAITING_RETRY come
+            // qualunque altro guasto tecnico. Lasciata fuori, la stessa connessione caduta
+            // produrrebbe due esiti diversi a seconda del momento — un'eccezione non gestita qui
+            // uscirebbe da process() senza scrivere alcun esito, lasciando il dataset in
+            // PROCESSING e la giornata recuperabile solo alla scadenza del lease. E' la forma
+            // del difetto gia' corretto una volta sugli eventi di guasto: cio' che serve a
+            // decidere non deve poter impedire di scrivere la decisione.
+            if (partitionGuard.hasRowsFor(dataset, businessDay)) {
+                return refuseAlreadyPopulated(batchId, businessDay, dataset, statusId,
+                        files.size());
+            }
             for (FdrBlobFile file : files) {
                 processFile(lease, dataset, file, guard, runId, totals);
                 // Fra un file e il successivo non c'e' alcuna transazione aperta: e' il punto
@@ -333,6 +353,72 @@ public class FdrDayProcessor {
         }
 
         return outcomeOf(batchId, businessDay, dataset, statusId, totals);
+    }
+
+    /**
+     * Il dataset ha gia' righe per questa giornata: non lo si rielabora.
+     *
+     * <p><strong>Lo scenario, con i numeri veri.</strong> Gli IUV del 15/09 sono 49 file. Se il
+     * trentesimo fallisce — Azure, la rete, un timeout — i primi ventinove sono gia' committati,
+     * perche' ogni file si scrive in transazioni limitate per conto suo. Il dataset va in
+     * {@code WAITING_RETRY}, mezz'ora dopo il poller riprende la giornata, e
+     * {@link FdrDayLease#wasAlreadyDone} risponde <em>no</em> — {@code WAITING_RETRY} non e' un
+     * esito positivo — quindi il dataset verrebbe riletto <em>da capo</em>, tutti e 49 i file. I
+     * primi ventinove finirebbero in banca dati una seconda volta, e con cinque tentativi fino a
+     * cinque. Nessun contatore lo direbbe: X ed N del nuovo tentativo combaciano fra loro perche'
+     * descrivono l'elaborazione, non la tabella.
+     *
+     * <p>Due porte portano qui, ed entrambe sono automatiche: il poller dei retry su un guasto
+     * ritentabile, e il recupero delle giornate abbandonate su un pod morto a meta' dataset.
+     *
+     * <p><strong>Perche' il rifiuto e non una riscrittura.</strong> Le tre vie alternative sono
+     * tutte escluse, e non per gusto: un checkpoint per file e' stato escluso dal cliente (e il
+     * log dei file espone solo scritture, cosa che un test impone); la deduplica e' esclusa dal
+     * requisito, perche' i duplicati veri del produttore devono restare visibili; e troncare da
+     * soli la partizione del dataset renderebbe automatica l'unica operazione distruttiva del
+     * modulo, che oggi richiede una REINGESTION esplicita. Fermarsi e' l'unica di queste che non
+     * perde ne' inventa dati.
+     *
+     * <p><strong>Perche' FAILED e non WAITING_RETRY.</strong> Ritentare ritroverebbe esattamente
+     * le stesse righe: non e' un guasto transitorio, e' una condizione che solo una decisione
+     * umana scioglie. {@code FAILED} non porta {@code NEXT_ATTEMPT_AT}, quindi il poller smette di
+     * ripassarci e la giornata resta ferma, visibile e intatta finche' qualcuno non lancia una
+     * REINGESTION — che svuota le due partizioni e ricostruisce da zero. Il tentativo gia'
+     * consumato dal claim resta dov'e': sommarne un altro a un conteggio che non verra' piu' usato
+     * non aggiunge nulla.
+     *
+     * <p><strong>I dati esistenti non vengono toccati.</strong> Restano consultabili — il cliente
+     * vuole poter vedere anche una giornata parziale — e lo stato del dataset e' cio' che dice che
+     * sono incompleti.
+     */
+    private FdrDatasetResult refuseAlreadyPopulated(long batchId, LocalDate businessDay,
+                                                    FdrDataset dataset, long statusId,
+                                                    int files) {
+        recordQuietly(batchId, statusId, businessDay, dataset, null,
+                FdrEventType.PARTIAL_DATA_PRESENT, FdrEventType.ERROR, "PARTIAL_DATA_PRESENT",
+                "Dataset already holds rows for this day: reprocessing would duplicate them",
+                "files=" + files);
+        // L'unica riga di log di questo percorso, e vale la pena averla: e' la sola condizione che
+        // ferma una giornata in modo definitivo chiedendo l'intervento di una persona. La tabella
+        // degli eventi la registra comunque, ma nessuno la interroga a meno di sapere gia' che e'
+        // successo qualcosa; qui diventa un segnale su cui si puo' costruire un allarme. Non e'
+        // invasiva: scatta al massimo una volta per dataset e solo nel caso anomalo.
+        //
+        // WARN e non ERROR, pur essendo ERROR la severita' sulla riga di evento: lo standard
+        // riserva ERROR alle anomalie che interrompono il flusso con un'eccezione e uno stack
+        // trace, mentre questo e' un rifiuto deliberato, senza guasto. Le due severita' divergono
+        // di proposito — non sono la stessa scala.
+        try (MdcScope ignored = MdcScope.phase("FDR_PARTIAL_DATA");
+             LogDetails details = LogDetails.open()
+                     .with("batch_id", batchId)
+                     .with("business_day", businessDay.toString())
+                     .with("dataset", dataset.name())
+                     .with("files", files)) {
+            log.warn("Refused an FDR dataset that already holds rows: a reingestion is required");
+        }
+        return FdrDatasetResult.of(dataset, FdrProcessingStatus.FAILED, 0, 0,
+                "PARTIAL_DATA_PRESENT",
+                "the day already holds rows of this dataset: a reingestion is required to rebuild it");
     }
 
     /**
@@ -830,9 +916,11 @@ public class FdrDayProcessor {
      * <p>La colonna sbagliata era però il danno minore. Lo stesso istante alimenta
      * {@code NEXT_ATTEMPT_AT}: su una giornata di quattro ore il tentativo successivo sarebbe
      * stato fissato <em>tre ore nel passato</em>, quindi il poller l'avrebbe ripresa al primo
-     * giro utile. <strong>L'intervallo di un'ora sarebbe stato annullato in silenzio</strong> per
-     * qualunque giornata più lunga di un'ora, bruciando i cinque tentativi in pochi minuti — lo
-     * scenario che la separazione fra cadenza del poll e intervallo di retry esiste per evitare.
+     * giro utile. <strong>L'intervallo di retry sarebbe stato annullato in silenzio</strong> per
+     * qualunque giornata più lunga dell'intervallo stesso, bruciando i cinque tentativi in pochi
+     * minuti — lo scenario che la separazione fra cadenza del poll e intervallo di retry esiste
+     * per evitare. Vale oggi a maggior ragione: l'intervallo è di mezz'ora, quindi la soglia da
+     * superare perché il difetto si manifesti è più bassa di quando fu osservato.
      *
      * <p>Nessun test con orologio fisso poteva accorgersene: con un {@code Clock} fermo l'istante
      * catturato e quello letto coincidono. Serve un orologio che avanza, ed è ciò che fa
