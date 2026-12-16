@@ -107,6 +107,37 @@ class SchedulerModeReconcilerTest {
     }
 
     /**
+     * La manutenzione delle partizioni appartiene al gruppo FDR, e solo a quello.
+     *
+     * <p>Non e' "manutenzione" nel senso dei sei job che non vengono mai potati: quelli non scrivono
+     * dato business e servono a tutti i sottosistemi, questo scrive DDL sulle tabelle FDR e i suoi
+     * bean esistono solo con {@code fdr.enabled=true}. Con FDR spento il suo JobDetail durevole
+     * resterebbe nello store a scattare contro un bean mai creato.
+     *
+     * <p>Il prezzo e' dichiarato nella Javadoc di {@code FDR_JOB_NAMES}: spegnere FDR ferma anche la
+     * potatura delle sue partizioni. Non e' un rischio di crescita, perche' con FDR spento non si
+     * scrive nulla.
+     */
+    @Test
+    void laManutenzioneDellePartizioniSegueFdrENonLIngestione() throws Exception {
+        String job = "fdrPartitionMaintenanceJob";
+        assertTrue(SchedulerModeReconciler.FDR_JOB_NAMES.contains(job));
+        assertFalse(SchedulerModeReconciler.INGESTION_JOB_NAMES.contains(job));
+        assertFalse(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES.contains(job));
+
+        reconciler(true, false, true, true).afterSingletonsInstantiated();
+
+        nonPotati(List.of(job));
+    }
+
+    @Test
+    void conFdrSpentoLaManutenzioneDellePartizioniVienePotata() throws Exception {
+        reconciler(true, true, false, true).afterSingletonsInstantiated();
+
+        potati(List.of("fdrPartitionMaintenanceJob"));
+    }
+
+    /**
      * Lo scanner e' un JobDetail durevole come gli altri: senza potatura, spegnere la ricerca
      * massiva lascerebbe il suo trigger a scattare nello store. Il bean non viene piu' creato —
      * {@code @ConditionalOnProperty} — quindi sarebbe un errore a ogni scatto.

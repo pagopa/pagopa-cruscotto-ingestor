@@ -90,9 +90,9 @@ class QuartzConfigurationTest {
         QuartzConfiguration configuration = configurationWith(new FdrProperties());
 
         assertThat(namesOf(configuration.buildJobDetails())).doesNotContain("fdrDailyJob",
-                "fdrCommandPollerJob", "fdrRetryPollerJob");
+                "fdrCommandPollerJob", "fdrRetryPollerJob", "fdrPartitionMaintenanceJob");
         assertThat(triggerNamesOf(configuration)).doesNotContain("fdrDailyTrigger",
-                "fdrCommandPollerTrigger", "fdrRetryPollerTrigger");
+                "fdrCommandPollerTrigger", "fdrRetryPollerTrigger", "fdrPartitionMaintenanceTrigger");
     }
 
     /**
@@ -211,7 +211,8 @@ class QuartzConfigurationTest {
         for (Class<?> job : List.of(
                 it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrDailyJob.class,
                 it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrCommandPollerJob.class,
-                it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrRetryPollerJob.class)) {
+                it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrRetryPollerJob.class,
+                it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrPartitionMaintenanceJob.class)) {
             assertThat(job.isAnnotationPresent(DisallowConcurrentExecution.class))
                     .as("%s senza @DisallowConcurrentExecution", job.getSimpleName())
                     .isTrue();
@@ -234,6 +235,99 @@ class QuartzConfigurationTest {
             assertThat(detail.isDurable()).as("%s non durevole", detail.getKey().getName()).isTrue();
         }
         assertThat(configuration.buildTriggers()).isNotNull();
+    }
+
+    // ─── Manutenzione delle partizioni ───────────────────────────────────────────
+
+    /**
+     * Il job di manutenzione esiste con FDR acceso, ma il suo trigger nasce solo con il proprio
+     * interruttore.
+     *
+     * <p>E' la stessa regola degli altri tre job FDR, con una differenza che conta: questo scrive DDL.
+     * Accendere la feature per provare la discovery non deve far partire da solo un job che crea (e un
+     * giorno elimina) partizioni, quindi {@code fdr.partition.enabled} parte a {@code false} e va
+     * acceso di proposito, insieme al changeSet che crea le due tabelle di audit.
+     */
+    @Test
+    void laManutenzioneDellePartizioniHaIlSuoInterruttore() {
+        FdrProperties off = fdrWith(false, false, false);
+        QuartzConfiguration withoutTrigger = configurationWith(off);
+
+        assertThat(namesOf(withoutTrigger.buildJobDetails()))
+                .as("il JobDetail e' durevole: esiste anche senza trigger")
+                .contains("fdrPartitionMaintenanceJob");
+        assertThat(triggerNamesOf(withoutTrigger)).doesNotContain("fdrPartitionMaintenanceTrigger");
+
+        FdrProperties on = fdrWith(false, false, false);
+        on.getPartition().setEnabled(true);
+
+        assertThat(triggerNamesOf(configurationWith(on)))
+                .contains("fdrPartitionMaintenanceTrigger")
+                .doesNotContain("fdrDailyTrigger", "fdrCommandPollerTrigger", "fdrRetryPollerTrigger");
+    }
+
+    /** L'interruttore della manutenzione non vale se la feature FDR e' spenta: i bean non esisterebbero. */
+    @Test
+    void laManutenzioneNonSiRegistraConLaFeatureSpenta() {
+        FdrProperties properties = new FdrProperties();
+        properties.getPartition().setEnabled(true);
+
+        QuartzConfiguration configuration = configurationWith(properties);
+
+        assertThat(namesOf(configuration.buildJobDetails())).doesNotContain("fdrPartitionMaintenanceJob");
+        assertThat(triggerNamesOf(configuration)).doesNotContain("fdrPartitionMaintenanceTrigger");
+    }
+
+    /**
+     * Cron e fuso vengono dalla configurazione della manutenzione, non da quella del DAILY.
+     *
+     * <p>Sono due orari distinti di proposito (03:00 contro 05:00): la manutenzione deve concludersi
+     * prima che parta l'elaborazione della giornata, non contendersi con lei le stesse partizioni.
+     * Un trigger che leggesse per errore {@code fdr.daily.*} si accenderebbe alle 05:00 insieme al
+     * DAILY, ed e' esattamente la sovrapposizione che la separazione degli orari evita.
+     */
+    @Test
+    void ilTriggerDellaManutenzioneUsaIlProprioCronEIlProprioFuso() {
+        FdrProperties properties = fdrWith(true, false, false);
+        properties.getDaily().setCron("0 0 5 * * ?");
+        properties.getDaily().setTimezone("Europe/Rome");
+        properties.getPartition().setEnabled(true);
+        properties.getPartition().setCron("0 30 3 * * ?");
+        properties.getPartition().setTimezone("UTC");
+
+        CronTrigger trigger = (CronTrigger) triggerNamed(configurationWith(properties),
+                "fdrPartitionMaintenanceTrigger");
+
+        assertThat(trigger.getCronExpression()).isEqualTo("0 30 3 * * ?");
+        assertThat(trigger.getTimeZone()).isEqualTo(TimeZone.getTimeZone("UTC"));
+    }
+
+    /** I default sono quelli della baseline: ogni giorno alle 03:00 di Roma, distinto dal DAILY delle 05:00. */
+    @Test
+    void ilCronDiDefaultDellaManutenzioneNonCoincideConQuelloDelDaily() {
+        FdrProperties properties = fdrWith(true, false, false);
+        properties.getPartition().setEnabled(true);
+        QuartzConfiguration configuration = configurationWith(properties);
+
+        CronTrigger maintenance = (CronTrigger) triggerNamed(configuration, "fdrPartitionMaintenanceTrigger");
+        CronTrigger daily = (CronTrigger) triggerNamed(configuration, "fdrDailyTrigger");
+
+        assertThat(maintenance.getCronExpression()).isEqualTo("0 0 3 * * ?");
+        assertThat(maintenance.getTimeZone()).isEqualTo(TimeZone.getTimeZone("Europe/Rome"));
+        assertThat(maintenance.getCronExpression()).isNotEqualTo(daily.getCronExpression());
+    }
+
+    /** Anche con tutti e quattro gli scheduler accesi, nessun nome si ripete: un omonimo sovrascrive in silenzio. */
+    @Test
+    void conTuttiEQuattroGliSchedulerAccesiINomiRestanoDistinti() {
+        FdrProperties properties = fdrWith(true, true, true);
+        properties.getPartition().setEnabled(true);
+        QuartzConfiguration configuration = configurationWith(properties);
+
+        assertThat(namesOf(configuration.buildJobDetails())).doesNotHaveDuplicates()
+                .contains("fdrPartitionMaintenanceJob");
+        assertThat(triggerNamesOf(configuration)).doesNotHaveDuplicates()
+                .contains("fdrPartitionMaintenanceTrigger");
     }
 
     // ─── Utilita' ────────────────────────────────────────────────────────────────

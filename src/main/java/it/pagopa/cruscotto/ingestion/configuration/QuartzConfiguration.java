@@ -21,6 +21,7 @@ import it.pagopa.cruscotto.ingestion.scheduler.QuartzExecutionLogCleanupJob;
 import it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties;
 import it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrDailyJob;
 import it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrCommandPollerJob;
+import it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrPartitionMaintenanceJob;
 import it.pagopa.cruscotto.ingestion.fdr.scheduler.QuartzFdrRetryPollerJob;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -141,6 +142,7 @@ public class QuartzConfiguration {
             jobDetails.add(fdrDailyJobDetail());
             jobDetails.add(fdrCommandPollerJobDetail());
             jobDetails.add(fdrRetryPollerJobDetail());
+            jobDetails.add(fdrPartitionMaintenanceJobDetail());
         }
 
         return jobDetails;
@@ -211,6 +213,14 @@ public class QuartzConfiguration {
                 fdrProperties.getRetry().getPollCron(), fdrRetryPollerJobDetail(),
                 "fdrRetryPollerTrigger", "fdr.retry.poll-cron",
                 fdrProperties.getDaily().getTimezone());
+        // Manutenzione delle partizioni: il fuso e' il suo, non quello del DAILY. Il cron delle 03:00
+        // si legge in un fuso, e la data di calendario su cui il job ragiona (oggi - 7 mesi) in un
+        // altro sarebbe il tipo di scarto che compare solo a cavallo della mezzanotte.
+        addStandaloneTriggerIfEnabled(triggers,
+                fdrProperties.isEnabled() && fdrProperties.getPartition().isEnabled(),
+                fdrProperties.getPartition().getCron(), fdrPartitionMaintenanceJobDetail(),
+                "fdrPartitionMaintenanceTrigger", "fdr.partition.cron",
+                fdrProperties.getPartition().getTimezone());
 
         return triggers;
     }
@@ -370,6 +380,14 @@ public class QuartzConfiguration {
     public JobDetail fdrRetryPollerJobDetail() {
         return JobBuilder.newJob(QuartzFdrRetryPollerJob.class)
                 .withIdentity("fdrRetryPollerJob")
+                .storeDurably()
+                .build();
+    }
+
+    @Bean
+    public JobDetail fdrPartitionMaintenanceJobDetail() {
+        return JobBuilder.newJob(QuartzFdrPartitionMaintenanceJob.class)
+                .withIdentity("fdrPartitionMaintenanceJob")
                 .storeDurably()
                 .build();
     }

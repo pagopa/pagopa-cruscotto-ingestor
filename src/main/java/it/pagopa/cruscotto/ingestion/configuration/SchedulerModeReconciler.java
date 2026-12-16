@@ -86,11 +86,18 @@ public class SchedulerModeReconciler implements SmartInitializingSingleton {
      * lavorare su FDR senza far crescere le tabelle dell'ingestione.</p>
      *
      * <p>La potatura resta indispensabile: il job store e' persistente, quindi spegnere la feature
-     * lascerebbe tre job durevoli e i loro trigger a scattare contro bean che non vengono piu'
+     * lascerebbe quattro job durevoli e i loro trigger a scattare contro bean che non vengono piu'
      * creati. Il guasto sarebbe uno stack trace al minuto su un nodo convinto che FDR sia spento.</p>
+     *
+     * <p>Il quarto, {@code fdrPartitionMaintenanceJob}, e' la manutenzione delle partizioni delle
+     * due tabelle business: vive qui e non fra i job di manutenzione perche' agisce su tabelle che
+     * esistono solo con FDR, quindi con FDR spento non ha nulla su cui lavorare. La conseguenza
+     * va saputa: spegnere FDR per fare spazio non fa eseguire la retention delle sue partizioni,
+     * e nessun errore lo segnala. Con FDR spento non cresce niente, quindi il costo e' non
+     * recuperare spazio, non consumarne.</p>
      */
     static final List<String> FDR_JOB_NAMES = List.of(
-        "fdrDailyJob", "fdrCommandPollerJob", "fdrRetryPollerJob");
+        "fdrDailyJob", "fdrCommandPollerJob", "fdrRetryPollerJob", "fdrPartitionMaintenanceJob");
 
     /** Deve combaciare con l'identita' del JobDetail in {@code MassiveSearchSchedulerConfiguration}. */
     static final String MASSIVE_SEARCH_SCANNER_JOB = "massiveSearchExecutionScannerJob";
