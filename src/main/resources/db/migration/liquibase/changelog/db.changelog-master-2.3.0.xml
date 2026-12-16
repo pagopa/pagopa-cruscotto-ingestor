@@ -71,6 +71,14 @@
          su righe esistenti perderebbe i codici senza che nulla lo segnali. -->
     <include file="2.3.0.fdr/11_fdr_business_drop_source_codes.xml" relativeToChangelogFile="true"/>
 
+    <!-- Ciclo di vita delle partizioni giornaliere delle due business. Il 12 crea lo storico della
+         manutenzione (due tabelle di audit, NON un registro di stato: l'esistenza fisica la dice il
+         catalogo); il 13 porta lo schema verso la finestra mobile eliminando le sole partizioni
+         future vuote oltre un mese, e scrive la propria traccia nelle tabelle del 12. L'ORDINE E'
+         VINCOLANTE: invertirli farebbe eseguire una DROP senza un posto dove registrarla. -->
+    <include file="2.3.0.fdr/12_fdr_partition_audit.xml" relativeToChangelogFile="true"/>
+    <include file="2.3.0.fdr/13_fdr_initial_future_partition_cleanup.xml" relativeToChangelogFile="true"/>
+
     <!-- Autorizzazioni delle API FDR: non servono all'Ingestor, che non espone endpoint FDR, ma al
          backend, che su quelle righe decide chi puo' chiamare cosa.
 

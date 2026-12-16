@@ -49,6 +49,12 @@ class FdrChangelogTest {
     /** La colonna che registra quando ABBIAMO scritto la riga, aggiunta alle due business. */
     private static final String INGESTED_AT = "2.3.0.fdr/09_fdr_business_ingested_at.xml";
 
+    /** Le due tabelle di storico della manutenzione delle partizioni: la traccia di cosa si e' fatto. */
+    private static final String PARTITION_AUDIT = "2.3.0.fdr/12_fdr_partition_audit.xml";
+
+    /** La pulizia una tantum delle partizioni future oltre l'orizzonte di un mese. */
+    private static final String FUTURE_CLEANUP = "2.3.0.fdr/13_fdr_initial_future_partition_cleanup.xml";
+
     /** Il master della release che introduce FDR. */
     private static final String MASTER = "db.changelog-master-2.3.0.xml";
 
@@ -359,21 +365,33 @@ class FdrChangelogTest {
     }
 
     /**
-     * Solo il 01 crea partizioni: l'orizzonte e il ciclo che le genera stanno li'.
+     * Le partizioni le crea il 01; il 13 le nomina soltanto nel proprio rollback.
      *
-     * <p>Un secondo changeSet che le ricreasse non fallirebbe soltanto - produrrebbe un orizzonte
-     * diverso dal primo, cioe' due verita' su quali giornate esistono.</p>
+     * <p>Un secondo changeSet che le ricreasse in avanti non fallirebbe soltanto - produrrebbe un
+     * orizzonte diverso dal primo, cioe' due verita' su quali giornate esistono. L'unica eccezione e'
+     * il rollback del 13, che deve poter rimettere le partizioni vuote che il suo ramo in avanti ha
+     * eliminato: ricrearle li' non e' un secondo orizzonte, e' tornare a quello di prima.
+     *
+     * <p>Dalla decisione sul ciclo di vita delle partizioni (2026-12-16) le partizioni
+     * <em>future</em> le crea anche il job notturno, a runtime: e' una decisione che supera il
+     * divieto precedente, ed e' ancorata da
+     * {@link #laDdlARuntimeStaInUnSoloPunto()}. Cio' che qui resta vero e' che nessun <em>changeSet</em>
+     * ne ricrea in avanti oltre al primo.
      */
     @Test
-    void soloIlPrimoChangeSetCreaPartizioni() {
+    void soloIlPrimoChangeSetCreaPartizioniInAvanti() {
         for (String name : fdrChangelogNames()) {
             if (name.startsWith("01_")) {
                 continue;
             }
-            assertThat(stripComments(read("2.3.0.fdr/" + name)))
-                    .as("%s crea partizioni", name)
+            String forward = stripRollbacks(stripComments(read("2.3.0.fdr/" + name)));
+            assertThat(forward)
+                    .as("%s crea partizioni in avanti", name)
                     .doesNotContain("PARTITION OF");
         }
+        assertThat(read(FUTURE_CLEANUP).substring(read(FUTURE_CLEANUP).indexOf("<rollback>")))
+                .as("il rollback della pulizia deve poter ricreare cio' che ha eliminato")
+                .contains("PARTITION OF");
     }
 
     /**
@@ -1364,22 +1382,35 @@ class FdrChangelogTest {
         assertThat(tooLong).isEmpty();
     }
 
-    // ─── Nessun DDL a runtime ────────────────────────────────────────────────────
+    // ─── La DDL a runtime ────────────────────────────────────────────────────────
+
+    /** L'unico file Java autorizzato a emettere DDL sulle partizioni FDR. */
+    private static final String ONLY_DDL_CLASS =
+            "it/pagopa/cruscotto/ingestion/fdr/partition/FdrPartitionDdl.java";
 
     /**
-     * La strategia approvata e' LIQUIBASE_PRECREATED_PARTITIONS_WITH_DEFAULT: le partizioni le crea
-     * Liquibase, mai l'applicazione. Un {@code CREATE TABLE} emesso da Java sul percorso di
-     * ingestion sarebbe DDL a runtime, con il suo lock e la sua imprevedibilita'. L'AS-IS non ne ha
-     * nessuno; questo test fa in modo che FDR non sia il primo.
+     * La DDL sulle partizioni sta in <strong>un solo punto</strong>: {@code FdrPartitionDdl}.
+     *
+     * <p>Questo test ancorava un divieto assoluto ("nessun DDL a runtime", strategia
+     * {@code LIQUIBASE_PRECREATED_PARTITIONS_WITH_DEFAULT}). La decisione sul ciclo di vita delle
+     * partizioni (2026-12-16) lo supera di proposito: la creazione anticipata e l'eliminazione delle partizioni oltre retention sono un job notturno, e
+     * un job notturno non puo' passare da Liquibase. Il test non e' stato cancellato perche' la parte
+     * che proteggeva resta vera e anzi piu' utile: se la DDL e' in un solo file, e' un solo file da
+     * rivedere, da provare e da spegnere. Una seconda {@code CREATE TABLE} o {@code DROP TABLE}
+     * emessa da un altro punto - magari sul percorso di ingestion, con il suo lock e la sua
+     * imprevedibilita' - fa fallire la build.
      *
      * <p>Cerca solo dentro i <strong>letterali di stringa</strong>, e non nel file intero: per
      * essere eseguito, il DDL deve stare fra virgolette. Cercando ovunque, il test segnalava una
      * frase in inglese - "no partition of its own" nel commento della guardia - cioe' falliva su
      * della documentazione corretta, che e' il modo piu' rapido per far disattivare un presidio
      * utile. I commenti vengono quindi esclusi esplicitamente.
+     *
+     * <p>{@code TRUNCATE} non e' compreso: la reingestione lo usa per decisione del cliente e ha le
+     * proprie guardie (preflight, partizione esistente, DEFAULT vuota).
      */
     @Test
-    void nessunDdlARuntimeNelCodiceJava() {
+    void laDdlARuntimeStaInUnSoloPunto() {
         Path sources = projectRoot().resolve("src/main/java");
         assertThat(sources).as("sorgenti Java non trovati in %s", sources).exists();
 
@@ -1389,7 +1420,7 @@ class FdrChangelogTest {
                 try {
                     String body = Files.readString(p, StandardCharsets.UTF_8);
                     if (containsDdlLiteral(body)) {
-                        offenders.add(p.getFileName().toString());
+                        offenders.add(sources.relativize(p).toString().replace('\\', '/'));
                     }
                 } catch (IOException e) {
                     throw new UncheckedIOException(e);
@@ -1399,10 +1430,18 @@ class FdrChangelogTest {
             throw new UncheckedIOException(e);
         }
 
-        assertThat(offenders).as("DDL a runtime nel codice applicativo").isEmpty();
+        assertThat(offenders)
+                .as("la DDL sulle partizioni deve stare solo in %s", ONLY_DDL_CLASS)
+                .containsExactly(ONLY_DDL_CLASS);
     }
 
-    /** Una riga di codice, non di commento, che porta fra virgolette un CREATE TABLE o PARTITION OF. */
+    /**
+     * Una riga di codice, non di commento, che porta fra virgolette una DDL sulle partizioni.
+     *
+     * <p>Comprende anche {@code DETACH}/{@code ATTACH PARTITION}: la variante {@code CONCURRENTLY}
+     * non e' transazionale, e sarebbe il modo in cui la coppia di una giornata smetterebbe di essere
+     * atomica senza che nulla lo dica.
+     */
     private static boolean containsDdlLiteral(String body) {
         return body.lines().anyMatch(line -> {
             String trimmed = line.trim();
@@ -1413,7 +1452,9 @@ class FdrChangelogTest {
                 return false;
             }
             String upper = trimmed.toUpperCase(Locale.ROOT);
-            return upper.contains("CREATE TABLE") || upper.contains("PARTITION OF");
+            return upper.contains("CREATE TABLE") || upper.contains("PARTITION OF")
+                    || upper.contains("DROP TABLE") || upper.contains("DETACH PARTITION")
+                    || upper.contains("ATTACH PARTITION");
         });
     }
 
@@ -2266,5 +2307,336 @@ class FdrChangelogTest {
         assertThat(withoutXmlComments(dropCodes()))
                 .doesNotContain("addForeignKeyConstraint")
                 .doesNotContain("foreignKeyName");
+    }
+
+    // ─── 12 e 13: ciclo di vita delle partizioni ─────────────────────────────────
+
+    private static String partitionAudit() {
+        return read(PARTITION_AUDIT);
+    }
+
+    private static String futureCleanup() {
+        return read(FUTURE_CLEANUP);
+    }
+
+    /** Il ramo in avanti del 13 senza commenti e senza il rollback: e' quello che gira in migration. */
+    private static String cleanupForward() {
+        String body = withoutXmlComments(futureCleanup());
+        return body.substring(0, body.indexOf("<rollback>"));
+    }
+
+    /**
+     * L'ordine nel master e' vincolante, non estetico: la pulizia scrive nelle tabelle di audit, quindi
+     * le tabelle devono esistere <strong>prima</strong>. Invertirli darebbe un changeSet che fallisce
+     * alla prima INSERT - e peggio, che potrebbe aver gia' eliminato partizioni senza poterlo
+     * registrare, se l'errore fosse arrivato dopo. Le precondizioni del 13 lo impediscono, ma il
+     * primo presidio e' che l'ordine sia quello giusto.
+     */
+    @Test
+    void ilMasterApplicaLAuditPrimaDellaPulizia() {
+        String master = read(MASTER);
+
+        assertThat(master).contains(PARTITION_AUDIT).contains(FUTURE_CLEANUP);
+        assertThat(master.indexOf(PARTITION_AUDIT)).isGreaterThan(master.indexOf(DROP_CODES));
+        assertThat(master.indexOf(FUTURE_CLEANUP))
+                .as("la pulizia deve venire dopo le tabelle di audit in cui scrive")
+                .isGreaterThan(master.indexOf(PARTITION_AUDIT));
+    }
+
+    /**
+     * Due tabelle, due sequenze, e nient'altro: <strong>non esiste un registro di stato</strong>.
+     *
+     * <p>L'esistenza fisica di una partizione la dice il catalogo di PostgreSQL. Una tabella con lo
+     * "stato corrente" di ogni partizione sarebbe una seconda fonte di verita' da riconciliare, e il
+     * giorno in cui divergesse nessuno saprebbe quale delle due credere. Qui si conserva solo la
+     * storia: cosa e' stato fatto, quando e con quanti dati dentro.
+     */
+    @Test
+    void lAuditHaSoloLeDueTabelleDiStoricoENessunRegistroDiStato() {
+        String body = withoutXmlComments(partitionAudit());
+
+        assertThat(countOf(body, "CREATE TABLE")).isEqualTo(2);
+        assertThat(body)
+                .contains("FDR_PARTITION_MAINTENANCE_RUN (")
+                .contains("FDR_PARTITION_OPERATION (")
+                .doesNotContain("FDR_PARTITION_MANAGEMENT");
+        assertThat(countOf(body, "<createSequence")).isEqualTo(2);
+    }
+
+    /** Le righe di operazione non si aggiornano: descrivono un atto concluso. Quindi nessun "ultimo controllo". */
+    @Test
+    void lAuditNonHaColonneDiStatoCorrente() {
+        String operation = withoutXmlComments(partitionAudit());
+        operation = operation.substring(operation.indexOf("CREATE TABLE ${schema_name}.FDR_PARTITION_OPERATION"));
+
+        assertThat(operation)
+                .doesNotContain("LAST_CHECK_AT")
+                .doesNotContain("UPDATED_AT")
+                .doesNotContain("DROPPED_AT")
+                .doesNotContain("LAST_OPERATION");
+    }
+
+    /**
+     * Nessun CHECK sulle colonne di stato, come sulle altre operative FDR: l'insieme dei valori lo
+     * chiude l'enum nell'applicazione, dove i test lo coprono. Un CHECK nel database andrebbe esteso
+     * con una migration a ogni nuovo valore, ed e' gia' successo nell'AS-IS.
+     */
+    @Test
+    void lAuditNonHaCheckSulleColonneDiStato() {
+        assertThat(withoutXmlComments(partitionAudit()))
+                .doesNotContain("CHECK (")
+                .doesNotContain("CHECK(");
+    }
+
+    /** La FK dall'operazione alla run e' {@code RESTRICT}, come tutte le FK operative FDR: nessuna retention certificata. */
+    @Test
+    void laFkDallOperazioneAllaRunEInRestrict() {
+        String body = withoutXmlComments(partitionAudit());
+
+        assertThat(body)
+                .contains("FOREIGN KEY (RUN_ID)")
+                .contains("REFERENCES ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN (RUN_ID) ON DELETE RESTRICT")
+                .contains("CONSTRAINT UQ_FDR_PARTITION_RUN_ID UNIQUE (RUN_ID)")
+                .doesNotContain("CASCADE");
+    }
+
+    /**
+     * Le due tabelle di audit non sono partizionate e non hanno retention: crescono di due righe al
+     * giorno piu' poche decine di operazioni, e il loro valore sta proprio nel durare piu' delle
+     * partizioni che raccontano.
+     */
+    @Test
+    void lAuditNonEPartizionatoENonHaRetention() {
+        assertThat(withoutXmlComments(partitionAudit()))
+                .doesNotContain("PARTITION BY")
+                .doesNotContain("PARTITION OF");
+    }
+
+    /** Gli istanti dell'audit sono nostri, non del sorgente: con il fuso, a differenza delle colonne business. */
+    @Test
+    void gliIstantiDellAuditPortanoIlFuso() {
+        String body = withoutXmlComments(partitionAudit());
+
+        assertThat(body).contains("TIMESTAMP WITH TIME ZONE");
+        assertThat(body).doesNotContain("TIMESTAMP WITHOUT TIME ZONE");
+        assertThat(body).as("nessuna colonna temporale senza fuso").doesNotContainPattern("TIMESTAMP\\s+NOT NULL");
+    }
+
+    @Test
+    void ilRollbackDelloAuditTogliePrimaLaTabellaFiglia() {
+        String body = partitionAudit();
+        String rollback = body.substring(body.indexOf("<rollback>"));
+
+        assertThat(rollback.indexOf("FDR_PARTITION_OPERATION"))
+                .as("la figlia ha la FK: va tolta per prima")
+                .isLessThan(rollback.indexOf("DROP TABLE IF EXISTS ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN"));
+        assertThat(rollback).contains("DROP SEQUENCE IF EXISTS").doesNotContain("CASCADE");
+    }
+
+    /**
+     * Il 13 si ferma, non si "marca eseguito", se le sue premesse mancano.
+     *
+     * <p>{@code HALT} e non {@code MARK_RAN}: un changeSet marcato applicato senza aver fatto niente
+     * lascerebbe le partizioni future dov'erano e nessuno lo saprebbe, mentre una migration che si
+     * ferma si vede e si corregge.
+     */
+    @Test
+    void laPuliziaSiFermaSeMancanoLeTabelleDiAuditOLeBusinessPartizionate() {
+        String body = futureCleanup();
+
+        assertThat(body).contains("<preConditions onFail=\"HALT\"");
+        assertThat(withoutXmlComments(body)).doesNotContain("MARK_RAN");
+        assertThat(body)
+                .as("le due business partizionate")
+                .contains("relkind = 'p'");
+        assertThat(body)
+                .as("le due tabelle di audit del changeSet 12")
+                .contains("fdr_partition_maintenance_run")
+                .contains("fdr_partition_operation");
+        assertThat(body).contains("server_version_num");
+    }
+
+    /**
+     * Mai CASCADE, mai TRUNCATE, mai DELETE: la pulizia elimina partizioni <em>vuote</em> e basta. Se
+     * una contenesse anche una sola riga si salta, non si svuota.
+     */
+    @Test
+    void laPuliziaNonUsaCascadeNeCancellaRighe() {
+        String forward = cleanupForward();
+
+        assertThat(forward)
+                .doesNotContain("CASCADE")
+                .doesNotContain("TRUNCATE")
+                .doesNotContainPattern("(?i)\\bDELETE\\s+FROM\\b");
+        assertThat(forward).contains("DROP TABLE %I.%I");
+    }
+
+    /**
+     * La condizione di candidatura e' una sola: l'estremo inferiore e' <strong>oltre</strong>
+     * l'orizzonte. Le partizioni passate non compaiono mai, e non ci puo' essere una soglia di
+     * retention nascosta: l'eliminazione ordinaria e' un'altra attivita', spenta di default.
+     */
+    @Test
+    void laPuliziaToccaSoloLeGiornateOltreLOrizzonteFuturo() {
+        String forward = cleanupForward();
+
+        assertThat(forward).contains("WHERE q.d > v_last_kept");
+        assertThat(forward)
+                .as("nessuna soglia di retention: le partizioni passate non si toccano")
+                .doesNotContain("v_cutoff")
+                .doesNotContain("7 months");
+        assertThat(forward).contains("interval '1 month'");
+    }
+
+    /** La data si calcola una volta, nel fuso configurato, e mai con CURRENT_DATE (che dipende dalla sessione). */
+    @Test
+    void laDataDiRiferimentoSiCalcolaUnaVoltaNelFusoDiRoma() {
+        String forward = cleanupForward();
+
+        assertThat(countOf(forward, "(now() AT TIME ZONE 'Europe/Rome')::date")).isEqualTo(1);
+        assertThat(forward).doesNotContain("CURRENT_DATE").doesNotContain("current_date");
+    }
+
+    /**
+     * La DEFAULT non e' mai candidata: si selezionano solo le partizioni con un intervallo
+     * ({@code FOR VALUES FROM}), e la DEFAULT ha {@code DEFAULT} al posto dei bound.
+     */
+    @Test
+    void laPuliziaNonTocchiMaiLaDefault() {
+        String forward = cleanupForward();
+
+        assertThat(forward).contains("LIKE 'FOR VALUES FROM%'");
+        assertThat(forward).doesNotContain("_default").doesNotContain("DEFAULT PARTITION");
+    }
+
+    /** I cinque impedimenti sono tutti presenti e vengono registrati con il loro codice. */
+    @Test
+    void laPuliziaRegistraIMotiviPerCuiSalta() {
+        String forward = cleanupForward();
+
+        for (String reason : List.of("PAIR_INCOMPLETE", "BOUNDS_OR_NAME_UNEXPECTED", "OWNER_UNEXPECTED",
+                "DAY_HAS_OPERATIONAL_STATE", "PARTITION_NOT_EMPTY")) {
+            assertThat(forward).as("motivo di salto %s", reason).contains("'" + reason + "'");
+        }
+    }
+
+    /**
+     * Il lock esclusivo precede la verifica di vuoto, e la verifica precede il DROP.
+     *
+     * <p>Invertire i primi due riaprirebbe la corsa che il lock esiste per chiudere: una scrittura
+     * concorrente potrebbe inserire una riga fra "e' vuota" e il DROP, e il changeSet l'eliminerebbe
+     * dichiarando di non aver perso niente.
+     */
+    @Test
+    void ilLockPrecedeLaVerificaDiVuotoEQuestaPrecedeIlDrop() {
+        String forward = cleanupForward();
+
+        int lock = forward.indexOf("LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE");
+        int empty = forward.indexOf("SELECT EXISTS (SELECT 1 FROM %I.%I)");
+        int drop = forward.indexOf("DROP TABLE %I.%I");
+
+        assertThat(lock).isGreaterThan(0);
+        assertThat(empty).as("la verifica di vuoto deve seguire il lock").isGreaterThan(lock);
+        assertThat(drop).as("il DROP deve seguire la verifica").isGreaterThan(empty);
+    }
+
+    /**
+     * I padri si bloccano PRIMA delle partizioni, e sempre FLUSSI poi IUV. Il DROP di una partizione
+     * prende comunque il padre in modo esclusivo; bloccare la partizione per prima dava, su PostgreSQL
+     * 16.15 con una lettura non potata in arrivo, un deadlock 3 volte su 3. Ancora il <em>perche'</em>:
+     * togliere queste due righe non romperebbe nessun altro test e reintrodurrebbe il difetto.
+     */
+    @Test
+    void iPadriSiBloccanoPrimaDellePartizioniNellOrdineDelleLetture() {
+        String forward = cleanupForward();
+
+        int padreFlussi = forward.indexOf("c_schema, 'fdr_flussi_rendicontazione');");
+        int padreIuv = forward.indexOf("c_schema, 'fdr_iuv_rendicontati');");
+        int partizioneFlussi = forward.indexOf("MODE', c_schema, v_f_name");
+        int drop = forward.indexOf("DROP TABLE %I.%I");
+
+        assertThat(padreFlussi).as("lock del padre dei flussi").isGreaterThan(0);
+        assertThat(padreIuv).as("lock del padre degli IUV, dopo quello dei flussi").isGreaterThan(padreFlussi);
+        assertThat(partizioneFlussi).as("le partizioni dopo entrambi i padri").isGreaterThan(padreIuv);
+        assertThat(drop).as("il DROP dopo ogni lock").isGreaterThan(partizioneFlussi);
+    }
+
+    /**
+     * La pulizia lascia una traccia di se' stessa: una riga di esecuzione {@code MIGRATION} che cita
+     * il proprio changeSet, e le operazioni collegate. Un DROP senza traccia non e' ricostruibile.
+     */
+    @Test
+    void laPuliziaLasciaLaPropriaTraccia() {
+        String forward = cleanupForward();
+
+        assertThat(forward)
+                .contains("'MIGRATION'")
+                .contains("2.3.0-fdr-13-initial-future-partition-cleanup")
+                .contains("INSERT INTO ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN")
+                .contains("INSERT INTO ${schema_name}.FDR_PARTITION_OPERATION");
+    }
+
+    /**
+     * Il coordinamento con DAILY e REINGESTION: un giorno con righe in {@code FDR_INGESTION_STATUS}
+     * non si elimina, anche se le partizioni sono vuote. E' lo stesso criterio del job, e dice che
+     * qualcuno ha gia' preso in carico quella giornata.
+     */
+    @Test
+    void unGiornoConStatoOperativoNonSiElimina() {
+        assertThat(cleanupForward())
+                .contains("FROM ${schema_name}.FDR_INGESTION_STATUS WHERE BUSINESS_DAY = v_day")
+                .contains("'DAY_HAS_OPERATIONAL_STATE'");
+    }
+
+    /** Dopo tre fallimenti di fila il ciclo si ferma: un lock che non si ottiene non si ottiene la volta dopo. */
+    @Test
+    void laPuliziaSiFermaDopoTreFallimentiConsecutivi() {
+        assertThat(cleanupForward())
+                .contains("EXIT WHEN v_consec >= 3")
+                .contains("EXCEPTION WHEN OTHERS");
+    }
+
+    /** Il rollback ricrea solo quello che questo changeSet ha eliminato, leggendolo dalle proprie righe di audit. */
+    @Test
+    void ilRollbackDellaPuliziaRicreaSoloCioCheAvevaEliminato() {
+        String body = futureCleanup();
+        String rollback = body.substring(body.indexOf("<rollback>"));
+
+        assertThat(rollback)
+                .contains("TRIGGER_TYPE = 'MIGRATION'")
+                .contains("PARTITION OF")
+                .doesNotContain("CASCADE");
+        assertThat(body)
+                .as("il rollback e' onesto su cosa non fa")
+                .contains("ROLLBACK ONESTO")
+                .contains("DA PROVARE PRIMA DI APPLICARE");
+    }
+
+    /** Nessun commento SQL dentro il blocco DO: Liquibase li rimuove prima di eseguire e puo' troncare il blocco. */
+    @Test
+    void ilBloccoPlpgsqlNonContieneCommentiSql() {
+        String body = cleanupForward();
+        String block = body.substring(body.indexOf("DO $cleanup$"), body.lastIndexOf("$cleanup$"));
+
+        assertThat(block).doesNotContain("--").doesNotContain("/*");
+    }
+
+    /**
+     * Il 13 non puo' toccare i changeSet gia' applicati: l'unico effetto sui file precedenti e'
+     * l'aggiunta di due include nel master. Se i checksum cambiassero, la migration fallirebbe su
+     * ogni ambiente che ha gia' applicato la 01-11.
+     */
+    @Test
+    void iChangeSetPrecedentiNonSonoStatiToccati() {
+        for (String name : fdrChangelogNames()) {
+            if (name.startsWith("12_") || name.startsWith("13_")) {
+                continue;
+            }
+            String body = read("2.3.0.fdr/" + name);
+            assertThat(body)
+                    .as("%s non deve conoscere la manutenzione delle partizioni", name)
+                    .doesNotContain("FDR_PARTITION_MAINTENANCE_RUN")
+                    .doesNotContain("FDR_PARTITION_OPERATION");
+        }
     }
 }

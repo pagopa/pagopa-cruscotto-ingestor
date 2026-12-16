@@ -2,7 +2,10 @@ package it.pagopa.cruscotto.ingestion.fdr.config;
 
 import org.junit.jupiter.api.Test;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
+import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
+import org.springframework.boot.context.properties.bind.PropertySourcesPlaceholdersResolver;
+import org.springframework.boot.context.properties.source.ConfigurationPropertySources;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 import org.springframework.context.annotation.Configuration;
@@ -279,7 +282,17 @@ class FdrPropertiesTest {
                 "fdr.command.cron",
                 "fdr.recovery.stale-after",
                 "fdr.recovery.lease-duration",
-                "fdr.recovery.heartbeat-interval");
+                "fdr.recovery.heartbeat-interval",
+                "fdr.partition.enabled",
+                "fdr.partition.cron",
+                "fdr.partition.timezone",
+                "fdr.partition.retention-months",
+                "fdr.partition.lookahead-months",
+                "fdr.partition.create-enabled",
+                "fdr.partition.drop-enabled",
+                "fdr.partition.dry-run",
+                "fdr.partition.lock-timeout",
+                "fdr.partition.stale-run-after");
 
         assertThat(declared)
                 .as("la lista va tenuta allineata al modello, o smette di misurare qualcosa")
@@ -511,7 +524,7 @@ class FdrPropertiesTest {
                 boolean.class, int.class, long.class, String.class, Duration.class,
                 FdrProperties.Storage.class, FdrProperties.Processing.class,
                 FdrProperties.Retry.class, FdrProperties.Daily.class, FdrProperties.Command.class,
-                FdrProperties.Recovery.class);
+                FdrProperties.Recovery.class, FdrProperties.Partition.class);
 
         List<Class<?>> fieldTypes = Arrays.stream(FdrProperties.class.getDeclaredFields())
                 .filter(field -> !field.isSynthetic())
@@ -627,6 +640,166 @@ class FdrPropertiesTest {
         runner.withPropertyValues("fdr.daily.cron=non un cron",
                         "fdr.daily.timezone=Europe/Roma",
                         "fdr.daily.override-business-day=ieri")
+                .run(context -> assertThat(context).hasNotFailed());
+    }
+
+    // ─── Manutenzione delle partizioni ───────────────────────────────────────────
+
+    /**
+     * I default sono quelli di un primo avvio che non puo' fare danni: spento, e anche da acceso in
+     * dry-run con l'eliminazione disabilitata. Sono i tre interruttori che separano "decide" da
+     * "crea" da "elimina", e un default sbagliato qui vorrebbe dire cancellare dato business senza
+     * che nessuno l'abbia chiesto: per questo sono ancorati uno per uno, e il valore atteso e' scritto
+     * nel test invece di essere derivato dal modello.
+     */
+    @Test
+    void ilPrimoAvvioDellaManutenzioneNonPuoFareDanni() {
+        runner.run(context -> {
+            FdrProperties.Partition partition = context.getBean(FdrProperties.class).getPartition();
+            assertThat(partition.isEnabled()).as("nasce spento").isFalse();
+            assertThat(partition.isDryRun()).as("da acceso, decide e non esegue").isTrue();
+            assertThat(partition.isDropEnabled())
+                    .as("l'eliminazione cancella dato business senza annulla: e' un gesto a parte")
+                    .isFalse();
+            assertThat(partition.isCreateEnabled()).isTrue();
+        });
+    }
+
+    /**
+     * Sette mesi di retention, uno di lookahead, ogni notte alle 03:00 ora italiana.
+     *
+     * <p>Sono DUE durate di calendario in mesi, non in giorni: la regola del requisito e' "sette
+     * mesi", e un numero di giorni sarebbe un'approssimazione che deriva. Le 03:00 stanno prima del
+     * DAILY delle 05:00, cosi' la giornata da scrivere trova la partizione pronta.
+     */
+    @Test
+    void iDefaultDellaManutenzioneSonoQuelliDelRequisito() {
+        runner.run(context -> {
+            FdrProperties.Partition partition = context.getBean(FdrProperties.class).getPartition();
+            assertThat(partition.getRetentionMonths()).isEqualTo(7);
+            assertThat(partition.getLookaheadMonths()).isEqualTo(1);
+            assertThat(partition.getCron()).isEqualTo("0 0 3 * * ?");
+            assertThat(partition.getTimezone()).isEqualTo("Europe/Rome");
+            assertThat(partition.getLockTimeout()).isEqualTo(Duration.ofSeconds(10));
+            assertThat(partition.getStaleRunAfter()).isEqualTo(Duration.ofMinutes(30));
+        });
+    }
+
+    /**
+     * Il valore di {@code application.yml} deve coincidere con il default del Java.
+     *
+     * <p>I due vivono in posti diversi e nessuno obbliga a tenerli allineati: se divergessero, il
+     * comportamento in produzione sarebbe quello del YAML e quello descritto dai test e dalla
+     * Javadoc sarebbe un altro. Qui il pericolo e' concreto, perche' un default del YAML diverso
+     * per {@code dry-run} o {@code drop-enabled} sarebbe il modo piu' silenzioso di accendere
+     * l'eliminazione.
+     */
+    @Test
+    void ilYamlEIlJavaDicononoLaStessaCosaSullaManutenzione() throws IOException {
+        StandardEnvironment environment = new StandardEnvironment();
+        environment.getPropertySources()
+                .remove(StandardEnvironment.SYSTEM_ENVIRONMENT_PROPERTY_SOURCE_NAME);
+        environment.getPropertySources()
+                .remove(StandardEnvironment.SYSTEM_PROPERTIES_PROPERTY_SOURCE_NAME);
+        new YamlPropertySourceLoader()
+                .load("application.yml", new ClassPathResource("application.yml"))
+                .forEach(source -> environment.getPropertySources().addFirst(source));
+        FdrProperties fromYaml = new FdrProperties();
+        // Il YAML usa segnaposto con default (${FDR_ENABLED:false}): senza il resolver il binder tenterebbe
+        // di leggere la stringa letterale come boolean e fallirebbe, invece di prendere il default.
+        new Binder(ConfigurationPropertySources.get(environment),
+                new PropertySourcesPlaceholdersResolver(environment))
+                .bind("fdr", Bindable.ofInstance(fromYaml));
+        FdrProperties.Partition yaml = fromYaml.getPartition();
+        FdrProperties.Partition java = new FdrProperties.Partition();
+
+        assertThat(yaml.isEnabled()).isEqualTo(java.isEnabled());
+        assertThat(yaml.isDryRun()).isEqualTo(java.isDryRun());
+        assertThat(yaml.isDropEnabled()).isEqualTo(java.isDropEnabled());
+        assertThat(yaml.isCreateEnabled()).isEqualTo(java.isCreateEnabled());
+        assertThat(yaml.getRetentionMonths()).isEqualTo(java.getRetentionMonths());
+        assertThat(yaml.getLookaheadMonths()).isEqualTo(java.getLookaheadMonths());
+        assertThat(yaml.getCron()).isEqualTo(java.getCron());
+        assertThat(yaml.getTimezone()).isEqualTo(java.getTimezone());
+        assertThat(yaml.getLockTimeout()).isEqualTo(java.getLockTimeout());
+        assertThat(yaml.getStaleRunAfter()).isEqualTo(java.getStaleRunAfter());
+    }
+
+    /** Le leve si legano tutte da variabile d'ambiente: e' cosi' che si passa da "decide" a "crea". */
+    @Test
+    void leLeveDellaManutenzioneSiLeganoDaConfigurazione() {
+        runner.withPropertyValues("fdr.enabled=true",
+                        "fdr.partition.enabled=true",
+                        "fdr.partition.dry-run=false",
+                        "fdr.partition.drop-enabled=true",
+                        "fdr.partition.create-enabled=false",
+                        "fdr.partition.retention-months=12",
+                        "fdr.partition.lookahead-months=2",
+                        "fdr.partition.lock-timeout=30s")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    FdrProperties.Partition partition = context.getBean(FdrProperties.class).getPartition();
+                    assertThat(partition.isEnabled()).isTrue();
+                    assertThat(partition.isDryRun()).isFalse();
+                    assertThat(partition.isDropEnabled()).isTrue();
+                    assertThat(partition.isCreateEnabled()).isFalse();
+                    assertThat(partition.getRetentionMonths()).isEqualTo(12);
+                    assertThat(partition.getLookaheadMonths()).isEqualTo(2);
+                    assertThat(partition.getLockTimeout()).isEqualTo(Duration.ofSeconds(30));
+                });
+    }
+
+    /** Zero mesi di retention cancellerebbe tutto cio' che non e' di oggi: non deve partire. */
+    @Test
+    void laRetentionDeveEssereAlmenoUnMese() {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.partition.enabled=true",
+                        "fdr.partition.retention-months=0")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    /** Zero mesi di lookahead lascerebbe il DAILY (che scrive "ieri") a un solo ritardo dal fermarsi. */
+    @Test
+    void ilLookaheadDeveEssereAlmenoUnMese() {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.partition.enabled=true",
+                        "fdr.partition.lookahead-months=0")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    /** Un lock senza tetto accoderebbe dietro di se' le scritture FDR: il tetto deve essere positivo. */
+    @Test
+    void ilTettoDiAttesaSuiLockDeveEssereIlPositivo() {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.partition.enabled=true",
+                        "fdr.partition.lock-timeout=0s")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    /** Stesso controllo del DAILY: un cron malformato si scoprirebbe in una riga di log allo startup. */
+    @Test
+    void unCronMalformatoDellaManutenzioneImpediscelAvvio() {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.partition.enabled=true",
+                        "fdr.partition.cron=ogni notte")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    /**
+     * Un fuso sconosciuto qui e' piu' grave che nel DAILY: sposta il cron, ma sposta anche il giorno
+     * su cui il job ragiona. {@code TimeZone.getTimeZone} non fallisce mai (risponde GMT), quindi
+     * senza il controllo a cavallo della mezzanotte la retention sbaglierebbe di un giorno.
+     */
+    @Test
+    void unFusoSconosciutoDellaManutenzioneImpediscelAvvio() {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.partition.enabled=true",
+                        "fdr.partition.timezone=Europe/Roma")
+                .run(context -> assertThat(context).hasFailed());
+    }
+
+    /** Come tutti gli scheduler FDR, i controlli valgono solo con il job acceso. */
+    @Test
+    void conLaManutenzioneSpentaNessunControlloSuiSuoiParametri() {
+        runner.withPropertyValues("fdr.enabled=true",
+                        "fdr.partition.cron=non un cron",
+                        "fdr.partition.timezone=Europe/Roma",
+                        "fdr.partition.retention-months=0")
                 .run(context -> assertThat(context).hasNotFailed());
     }
 }

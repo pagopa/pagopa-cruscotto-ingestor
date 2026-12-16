@@ -55,6 +55,9 @@ public class FdrProperties {
     @NestedConfigurationProperty
     private Recovery recovery = new Recovery();
 
+    @NestedConfigurationProperty
+    private Partition partition = new Partition();
+
     /**
      * Blob container of the daily FDR drops. The storage account itself (connection string /
      * secret) is shared and lives under {@code azure.blob}: only the dedicated container is defined
@@ -233,6 +236,76 @@ public class FdrProperties {
     }
 
     /**
+     * Manutenzione delle partizioni giornaliere delle due tabelle business.
+     *
+     * <p>Nasce <strong>spenta e innocua</strong>: anche accesa, i default la lasciano in
+     * {@code dry-run}, cioe' un job che osserva il catalogo, decide cosa farebbe e lo scrive in
+     * {@code FDR_PARTITION_OPERATION} senza eseguire una sola DDL. Passare dal "decide" al "fa" e'
+     * un gesto esplicito e in due tempi, perche' le due cose hanno un costo molto diverso:
+     * <ul>
+     *   <li>{@code dry-run=false} abilita la <strong>creazione</strong> (se {@code create-enabled}),
+     *       che e' innocua: una partizione in piu' si elimina;</li>
+     *   <li>{@code drop-enabled=true} abilita l'<strong>eliminazione</strong>, che cancella dato
+     *       business e non ha un annulla. E' un interruttore a parte e resta falso finche' non sono
+     *       decisi retention, risorse e comportamento di una reingestione oltre retention.</li>
+     * </ul>
+     *
+     * <p>Le due durate di calendario sono in <em>mesi</em>, non in giorni: sette mesi e' esattamente
+     * la regola che il requisito enuncia, e l'aritmetica di calendario gestisce da sola i mesi di
+     * lunghezza diversa. Un equivalente in giorni sarebbe un'approssimazione che deriva.
+     */
+    @Getter
+    @Setter
+    public static class Partition {
+
+        /** Se il job e' pianificato. Spento di default, come ogni altro job FDR. */
+        private boolean enabled = false;
+
+        /** Ogni notte alle 03:00, prima del DAILY delle 05:00: la giornata da scrivere trova la partizione pronta. */
+        private String cron = "0 0 3 * * ?";
+
+        /**
+         * Fuso in cui si legge "oggi" e si pianifica il cron. Esplicito per la stessa ragione del
+         * DAILY: la data di calendario dipende dal fuso, e a cavallo della mezzanotte UTC e Roma
+         * dicono giorni diversi.
+         */
+        private String timezone = "Europe/Rome";
+
+        /** Mesi di calendario di dati da conservare, contati all'indietro da oggi. */
+        private int retentionMonths = 7;
+
+        /** Mesi di calendario di partizioni da tenere gia' pronte in avanti. */
+        private int lookaheadMonths = 1;
+
+        /** Crea le partizioni mancanti della finestra. Ha effetto solo con {@code dry-run=false}. */
+        private boolean createEnabled = true;
+
+        /**
+         * Elimina le partizioni oltre retention. <strong>Falso di default e va tenuto tale</strong>
+         * finche' non e' deciso cosa succede a una reingestione oltre retention: il DROP cancella
+         * dato business in modo irreversibile.
+         */
+        private boolean dropEnabled = false;
+
+        /** Nessuna DDL, ne' CREATE ne' DROP: il job decide e registra, non esegue. */
+        private boolean dryRun = true;
+
+        /**
+         * Quanto una DDL puo' attendere un lock prima di rinunciare. Una DDL su una partizione
+         * prende un lock esclusivo sul padre: senza tetto si accoderebbe dietro una query lunga e,
+         * peggio, farebbe accodare dietro di se' tutte le scritture FDR. Scaduto, l'operazione
+         * fallisce in modo pulito e viene ritentata il giorno dopo.
+         */
+        private Duration lockTimeout = Duration.ofSeconds(10);
+
+        /**
+         * Da quanto una esecuzione ferma in {@code RUNNING} si considera morta e viene chiusa come
+         * {@code INTERRUPTED}. Una esecuzione dura secondi: mezz'ora e' ampiamente oltre.
+         */
+        private Duration staleRunAfter = Duration.ofMinutes(30);
+    }
+
+    /**
      * Fails fast at startup when the feature is on and its configuration cannot work.
      *
      * <p>Validation is gated on {@link #enabled} on purpose: the existing environments do not supply
@@ -262,6 +335,7 @@ public class FdrProperties {
         requirePositiveDuration(recovery.getHeartbeatInterval(), "fdr.recovery.heartbeat-interval");
         validateLease();
         validateSchedules();
+        validatePartition();
 
         try (LogDetails ignored = LogDetails.open()
                 .with("container", storage.getContainer())
@@ -318,6 +392,25 @@ public class FdrProperties {
             requireCron(retry.getPollCron(), "fdr.retry.poll-cron");
         }
         requireIsoDate(daily.getOverrideBusinessDay(), "fdr.daily.override-business-day");
+    }
+
+    /**
+     * I parametri della manutenzione si controllano solo a job acceso, come gli altri scheduler.
+     *
+     * <p>I due mesi devono essere almeno uno. Zero lookahead significherebbe creare la partizione
+     * del giorno nel giorno stesso, cioe' lasciare il DAILY (che scrive "ieri") a un solo ritardo
+     * dal fermarsi; zero retention cancellerebbe tutto cio' che non e' di oggi.
+     */
+    private void validatePartition() {
+        if (!partition.isEnabled()) {
+            return;
+        }
+        requireCron(partition.getCron(), "fdr.partition.cron");
+        requireKnownTimezone(partition.getTimezone(), "fdr.partition.timezone");
+        requirePositive(partition.getRetentionMonths(), "fdr.partition.retention-months");
+        requirePositive(partition.getLookaheadMonths(), "fdr.partition.lookahead-months");
+        requirePositiveDuration(partition.getLockTimeout(), "fdr.partition.lock-timeout");
+        requirePositiveDuration(partition.getStaleRunAfter(), "fdr.partition.stale-run-after");
     }
 
     private static void requireCron(String value, String property) {

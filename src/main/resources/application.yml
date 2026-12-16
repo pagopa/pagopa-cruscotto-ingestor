@@ -590,6 +590,36 @@ fdr:
     # worker sta lavorando benissimo.
     lease-duration: ${FDR_RECOVERY_LEASE_DURATION:5m}
     heartbeat-interval: ${FDR_RECOVERY_HEARTBEAT_INTERVAL:30s}
+  # Manutenzione notturna delle partizioni giornaliere delle due tabelle business: crea in anticipo
+  # quelle della finestra [oggi - retention, oggi + lookahead] e pianifica l'eliminazione di quelle
+  # oltre retention. Il catalogo di PostgreSQL e' l'unica fonte di verita' sull'esistenza delle
+  # partizioni; FDR_PARTITION_OPERATION e FDR_PARTITION_MAINTENANCE_RUN ne registrano solo la
+  # storia, perche' un DROP e' l'unica cosa che il catalogo non ricorda.
+  #
+  # PRIMO AVVIO SICURO. Spento, e anche da acceso i default lo lasciano in dry-run: decide e
+  # registra, non esegue una sola DDL. Si passa in due tempi, deliberatamente separati:
+  #   1. dry-run=false  -> abilita la CREAZIONE (innocua: una partizione in piu' si elimina);
+  #   2. drop-enabled=true -> abilita l'ELIMINAZIONE, che cancella dato business senza annulla.
+  # Il secondo NON va acceso finche' non sono decisi retention, risorse e il comportamento di una
+  # reingestione oltre retention (vedi handover FDR, sezione sul ciclo di vita delle partizioni).
+  #
+  # Retention e lookahead sono in MESI di calendario, non in giorni: sette mesi e' la regola del
+  # requisito, e l'aritmetica di calendario gestisce da sola i mesi di lunghezza diversa.
+  partition:
+    enabled: ${FDR_PARTITION_ENABLED:false}
+    # Prima del DAILY delle 05:00, cosi' la giornata da scrivere trova la partizione pronta.
+    cron: ${FDR_PARTITION_CRON:0 0 3 * * ?}
+    timezone: ${FDR_PARTITION_TIMEZONE:Europe/Rome}
+    retention-months: ${FDR_PARTITION_RETENTION_MONTHS:7}
+    lookahead-months: ${FDR_PARTITION_LOOKAHEAD_MONTHS:1}
+    create-enabled: ${FDR_PARTITION_CREATE_ENABLED:true}
+    drop-enabled: ${FDR_PARTITION_DROP_ENABLED:false}
+    dry-run: ${FDR_PARTITION_DRY_RUN:true}
+    # Tetto di attesa di una DDL su un lock: scaduto, l'operazione fallisce pulita e si riprova
+    # la notte dopo, invece di accodare dietro di se' le scritture FDR.
+    lock-timeout: ${FDR_PARTITION_LOCK_TIMEOUT:10s}
+    # Una esecuzione ferma in RUNNING oltre questa soglia viene chiusa come INTERRUPTED.
+    stale-run-after: ${FDR_PARTITION_STALE_RUN_AFTER:30m}
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging:

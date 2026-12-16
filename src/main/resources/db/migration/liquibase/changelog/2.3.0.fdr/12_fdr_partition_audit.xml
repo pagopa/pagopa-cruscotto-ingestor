@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="
+      http://www.liquibase.org/xml/ns/dbchangelog
+      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <property name="schema_name" value="sert_ingestor"/>
+
+    <!--
+      Lo storico della manutenzione delle partizioni FDR: due tabelle, una per esecuzione e una per
+      operazione.
+
+      COSA NON SONO. Non sono un registro di stato delle partizioni. Il catalogo di PostgreSQL
+      (pg_inherits, pg_class) e' l'unica fonte di verita' su quali partizioni esistono e su cosa
+      contengono; una tabella che lo rispecchiasse non potrebbe esserne l'autorita' e potrebbe solo
+      divergere. Per questo NON ci sono colonne di stato corrente, "ultimo controllo" o conteggi
+      mantenuti, e NON si scrive una riga per ogni partizione soltanto osservata a ogni esecuzione.
+
+      COSA SONO. L'unica cosa che il catalogo non ricorda: cosa e' stato fatto e quando. Una
+      partizione eliminata non lascia traccia, e un DROP e' l'unica operazione del modulo che cancella
+      dato business senza un annulla. Le righe di FDR_PARTITION_OPERATION sono append-only: descrivono
+      un atto gia' concluso nel momento in cui si scrivono, e non vengono mai aggiornate. Per questo
+      OPERATION non ha una macchina a stati e RUN si chiude con un solo UPDATE.
+
+      ORDINE. Questo changeSet precede la pulizia iniziale delle partizioni future (il 13), che
+      scrive qui dentro: una DROP non tracciata non deve esistere, nemmeno in migration.
+
+      PERCHE' LA FK DA OPERATION A RUN. E' una relazione interna alle due tabelle di audit, quindi
+      costa poco e impedisce una riga di operazione orfana. La FK e' sulla chiave logica RUN_ID
+      (un UUID, UNIQUE) e non sull'ID tecnico, cosi' una riga e' leggibile da sola senza join. In
+      RESTRICT: la prima pulizia dello storico dovra' cancellare i figli di proposito. NESSUNA FK
+      verso le tabelle business, STATUS o ANAG_*: accoppierebbe retention diverse e, per le
+      business, bloccherebbe proprio il DROP di una partizione.
+
+      LUNGHEZZE. TABLE_NAME e PARTITION_NAME sono VARCHAR(63) perche' e' il limite reale degli
+      identificatori PostgreSQL (NAMEDATALEN - 1): un nome piu' lungo non puo' esistere. I testi
+      diagnostici (ERROR_MESSAGE) sono accorciati dall'applicazione, qui e' lecito perche' e' testo
+      nostro e non dato del sorgente.
+
+      NESSUN CHECK su TRIGGER_TYPE, STATUS, OPERATION, OUTCOME, come sulle altre operative FDR: la
+      validazione sta nell'applicazione, dove un enum la rende verificabile dai test. L'unico CHECK
+      dell'AS-IS su un campo analogo ha gia' dovuto essere esteso da una migration successiva.
+
+      NON PARTIZIONATE, SENZA RETENTION. Crescita: due righe al giorno su RUN e poche decine su
+      OPERATION a regime, centinaia solo il giorno di una eliminazione di massa. Non e' certificata
+      una retention, e questo storico ha una vita utile potenzialmente lunga: e' cio' che risponde a
+      "che fine ha fatto la partizione di marzo" mesi dopo.
+
+      TIMESTAMP WITH TIME ZONE perche' sono istanti nostri, non dati del sorgente (la regola che
+      conserva l'orario locale del CSV vale per il dato del cliente, non per l'audit).
+    -->
+
+    <changeSet id="2.3.0-fdr-12-partition-audit" author="system" context="ddl">
+
+        <createSequence schemaName="${schema_name}" sequenceName="SQ_FDR_PARTITION_MAINTENANCE_RUN"/>
+        <createSequence schemaName="${schema_name}" sequenceName="SQ_FDR_PARTITION_OPERATION"/>
+
+        <!-- Una riga per esecuzione.
+
+             SOURCE_REF e' il riferimento a chi ha originato l'esecuzione quando non e' lo scheduler:
+             per TRIGGER_TYPE = MIGRATION e' l'id del changeSet che l'ha scritta. Per un'esecuzione
+             pianificata resta nullo. Esiste per poter ricollegare una riga di audit alla migration
+             senza dover indovinare dalla data.
+
+             I contatori contano PARTIZIONI, non giornate. PARTITIONS_SKIPPED conta solo gli
+             impedimenti (giornata in uso, coppia incompleta, DEFAULT gia' popolata): le decisioni di
+             configurazione - dry-run, drop disabilitato - sono nei candidati, non qui, altrimenti ogni
+             notte con il DROP spento risulterebbe "con avvisi". -->
+        <sql splitStatements="false">
+CREATE TABLE ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN (
+    ID                 BIGINT                   NOT NULL,
+    RUN_ID             VARCHAR(36)              NOT NULL,
+    TRIGGER_TYPE       VARCHAR(16)              NOT NULL,
+    STATUS             VARCHAR(32)              NOT NULL,
+    INSTANCE_ID        VARCHAR(64),
+    CORRELATION_ID     VARCHAR(100),
+    SOURCE_REF         VARCHAR(128),
+    STARTED_AT         TIMESTAMP WITH TIME ZONE NOT NULL,
+    COMPLETED_AT       TIMESTAMP WITH TIME ZONE,
+    DURATION_MS        BIGINT,
+    TIMEZONE           VARCHAR(64),
+    RETENTION_MONTHS   INTEGER,
+    LOOKAHEAD_MONTHS   INTEGER,
+    CUTOFF_DATE        DATE,
+    FUTURE_HORIZON     DATE,
+    DRY_RUN            BOOLEAN                  NOT NULL,
+    CREATE_ENABLED     BOOLEAN                  NOT NULL,
+    DROP_ENABLED       BOOLEAN                  NOT NULL,
+    PARTITIONS_FOUND   INTEGER,
+    CREATE_CANDIDATES  INTEGER,
+    DROP_CANDIDATES    INTEGER,
+    PARTITIONS_CREATED INTEGER,
+    PARTITIONS_DROPPED INTEGER,
+    PARTITIONS_SKIPPED INTEGER,
+    PARTITIONS_FAILED  INTEGER,
+    DEFAULT_FLUSSI_ROWS BIGINT,
+    DEFAULT_IUV_ROWS   BIGINT,
+    ERROR_CODE         VARCHAR(128),
+    ERROR_MESSAGE      VARCHAR(1000),
+    CREATED_AT         TIMESTAMP WITH TIME ZONE NOT NULL,
+    UPDATED_AT         TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT FDR_PARTITION_MAINTENANCE_RUN_PK PRIMARY KEY (ID),
+    CONSTRAINT UQ_FDR_PARTITION_RUN_ID UNIQUE (RUN_ID)
+)
+        </sql>
+
+        <!-- Una riga per decisione significativa su una partizione.
+
+             ROWS_BEFORE e SIZE_BYTES_BEFORE si valorizzano solo per un DROP eseguito: contare le
+             righe di una partizione da milioni ogni notte, per candidati che non si eliminano,
+             sarebbe costo senza informazione. ROWS_DELETED distingue un DROP eseguito da una
+             osservazione: in un DRY_RUN le righe non vengono cancellate.
+
+             ELIGIBILITY_REASON e CUTOFF_DATE sono dei soli DROP: dicono PERCHE' era eliminabile e
+             rispetto a quale soglia, cosi' la decisione resta leggibile anche se la retention
+             cambia in seguito. -->
+        <sql splitStatements="false">
+CREATE TABLE ${schema_name}.FDR_PARTITION_OPERATION (
+    ID                 BIGINT                   NOT NULL,
+    RUN_ID             VARCHAR(36)              NOT NULL,
+    TABLE_NAME         VARCHAR(63)              NOT NULL,
+    PARTITION_NAME     VARCHAR(63)              NOT NULL,
+    PARTITION_DATE     DATE                     NOT NULL,
+    PARTITION_FROM     DATE                     NOT NULL,
+    PARTITION_TO       DATE                     NOT NULL,
+    OPERATION          VARCHAR(16)              NOT NULL,
+    OUTCOME            VARCHAR(16)              NOT NULL,
+    ROWS_BEFORE        BIGINT,
+    SIZE_BYTES_BEFORE  BIGINT,
+    STARTED_AT         TIMESTAMP WITH TIME ZONE NOT NULL,
+    COMPLETED_AT       TIMESTAMP WITH TIME ZONE NOT NULL,
+    DURATION_MS        BIGINT,
+    SKIP_REASON        VARCHAR(128),
+    ERROR_CODE         VARCHAR(128),
+    ERROR_MESSAGE      VARCHAR(1000),
+    ELIGIBILITY_REASON VARCHAR(255),
+    CUTOFF_DATE        DATE,
+    ROWS_DELETED       BIGINT,
+    CREATED_AT         TIMESTAMP WITH TIME ZONE NOT NULL,
+    CONSTRAINT FDR_PARTITION_OPERATION_PK PRIMARY KEY (ID),
+    CONSTRAINT FK_FDR_PARTITION_OP_RUN FOREIGN KEY (RUN_ID)
+        REFERENCES ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN (RUN_ID) ON DELETE RESTRICT
+)
+        </sql>
+
+        <!-- Indici: ognuno serve una query concreta.
+
+             RUN (STARTED_AT DESC): "le ultime esecuzioni", la prima cosa che si guarda.
+             RUN (STATUS, STARTED_AT): trovare le esecuzioni rimaste RUNNING, che e' la query che il
+             job fa a ogni avvio per marcarle INTERRUPTED.
+             OPERATION (RUN_ID): il dettaglio di una esecuzione; serve anche alla FK, perche'
+             PostgreSQL non indicizza da se' il lato figlio.
+             OPERATION (PARTITION_DATE): "che fine ha fatto la partizione del giorno D".
+             OPERATION (OPERATION, OUTCOME, STARTED_AT DESC): "tutte le eliminazioni riuscite", "tutti i
+             fallimenti". -->
+        <sql>CREATE INDEX IDX_FDR_PART_RUN_STARTED
+             ON ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN (STARTED_AT DESC)</sql>
+        <sql>CREATE INDEX IDX_FDR_PART_RUN_STATUS
+             ON ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN (STATUS, STARTED_AT)</sql>
+        <sql>CREATE INDEX IDX_FDR_PART_OP_RUN
+             ON ${schema_name}.FDR_PARTITION_OPERATION (RUN_ID)</sql>
+        <sql>CREATE INDEX IDX_FDR_PART_OP_DATE
+             ON ${schema_name}.FDR_PARTITION_OPERATION (PARTITION_DATE)</sql>
+        <sql>CREATE INDEX IDX_FDR_PART_OP_KIND
+             ON ${schema_name}.FDR_PARTITION_OPERATION (OPERATION, OUTCOME, STARTED_AT DESC)</sql>
+
+        <!-- ROLLBACK. Prima OPERATION (ha la FK), poi RUN, poi le sequenze.
+
+             E' sicuro solo accettando di perdere lo storico gia' scritto: queste tabelle non
+             contengono dato business, quindi annullarle non rende nessuna giornata incompleta, rende
+             soltanto impossibile sapere cosa e' stato eliminato. Se il changeSet 13 e' stato eseguito,
+             ANNULLARE IL 12 PRIMA DEL 13 e' impossibile (Liquibase annulla in ordine inverso) e la
+             pulizia delle partizioni future va annullata per prima. -->
+        <rollback>
+            <sql>DROP TABLE IF EXISTS ${schema_name}.FDR_PARTITION_OPERATION</sql>
+            <sql>DROP TABLE IF EXISTS ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN</sql>
+            <sql>DROP SEQUENCE IF EXISTS ${schema_name}.SQ_FDR_PARTITION_OPERATION</sql>
+            <sql>DROP SEQUENCE IF EXISTS ${schema_name}.SQ_FDR_PARTITION_MAINTENANCE_RUN</sql>
+        </rollback>
+    </changeSet>
+
+</databaseChangeLog>
