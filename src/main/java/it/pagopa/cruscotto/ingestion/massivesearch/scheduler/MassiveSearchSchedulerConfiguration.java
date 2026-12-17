@@ -29,10 +29,12 @@ import org.springframework.context.annotation.Configuration;
  * from configuration; nothing is hardcoded. The job/trigger are (re)registered idempotently at
  * startup so a changed cron is picked up on the next boot.</p>
  *
- * <p><b>Run mode:</b> the scanner is registered only when {@code app.mode} includes MASSIVE_SEARCH and
- * the master switch {@code app.scheduler-enabled} is true (see {@link AppModeProperties}). In those
- * cases the shared scheduler is guaranteed to auto-start, so the scanner fires; in INGESTOR-only mode
- * (or when the scheduler is disabled) registration is skipped.</p>
+ * <p><b>Interruttori:</b> lo scanner dipende dal proprio {@code massive-search.scheduler.enabled} —
+ * valutato dalla {@code @ConditionalOnProperty} sopra, quindi a feature spenta questa classe non
+ * viene nemmeno creata — e dalla pausa generale {@code app.scheduler-enabled} (vedi
+ * {@link AppModeProperties}). <strong>Non dipende piu' dall'ingestione ADX</strong>: i tre
+ * sottosistemi sono indipendenti, e la vecchia {@code app.mode} che li accoppiava non esiste
+ * piu'.</p>
  */
 @Slf4j
 @Configuration
@@ -55,10 +57,9 @@ public class MassiveSearchSchedulerConfiguration implements SmartInitializingSin
 
     @Override
     public void afterSingletonsInstantiated() {
-        if (!appModeProperties.massiveSearchActive()) {
+        if (!appModeProperties.isSchedulerEnabled()) {
             try (LogDetails ignored = LogDetails.open()
-                    .with("mode", String.valueOf(appModeProperties.getMode()))
-                    .with("scheduler_enabled", appModeProperties.isSchedulerEnabled())) {
+                    .with("scheduler_enabled", false)) {
                 log.info("Massive Search scanner not registered");
             }
             return;

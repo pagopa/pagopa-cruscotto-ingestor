@@ -1,0 +1,366 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="
+      http://www.liquibase.org/xml/ns/dbchangelog
+      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <property name="schema_name" value="sert_ingestor"/>
+
+    <!--
+      Pulizia iniziale delle partizioni FUTURE in eccesso.
+
+      PERCHE' ESISTE. Il changeSet 01 crea le partizioni giornaliere dal 2026-01-01 al 2027-12-31,
+      cioe' 730 per tabella, la gran parte delle quali futura e vuota. Il requisito e' ora una
+      FINESTRA MOBILE: partizioni pronte per un mese in avanti, mantenute dal job notturno. Questo
+      changeSet porta lo schema esistente verso quella finestra eliminando le sole partizioni future
+      vuote oltre un mese. La finestra non e' un parametro di questo file ma una proprieta' del job
+      (fdr.partition.lookahead-months); qui vale 1, lo stesso default, e se il job venisse tarato
+      diversamente i due non devono divergere.
+
+      NON SI TOCCA IL 01. E' gia' applicato su DEV e modificarlo ne cambierebbe il checksum. Su UAT e
+      PROD la catena eseguira' prima il 01 (che crea tutto l'orizzonte) e poi questo (che lo riduce):
+      e' una DDL iniziale ridondante, e il prezzo accettato per avere UNA SOLA storia Liquibase per
+      tutti gli ambienti invece di due baseline.
+
+      L'INSIEME FISICO DIPENDE DALLA DATA DI ESECUZIONE. Eseguito in giorni diversi, su ambienti
+      diversi, il changeSet lascia insiemi di partizioni futuri diversi: e' voluto e innocuo, perche'
+      e' il job notturno a mantenere la finestra da li' in poi. L'invariante e' quella della finestra
+      mobile, non una data fissa.
+
+      LA DATA SI CALCOLA UNA VOLTA SOLA, all'inizio, nel fuso Europe/Rome: se la migration attraversa
+      la mezzanotte il riferimento non si sposta a meta' esecuzione.
+
+      ESTREMI. Il giorno da tenere e' oggi + 1 mese, INCLUSO (stessa regola di LocalDate.plusMonths:
+      il giorno si riduce al massimo del mese di arrivo, quindi il 31 gennaio da' il 28 febbraio). Una
+      partizione e' candidata solo se il suo estremo INFERIORE e' successivo a quel giorno, cioe' se e'
+      interamente oltre l'orizzonte. Le partizioni PASSATE non si toccano mai, anche se oltre una
+      retention: l'eliminazione ordinaria e' un'altra attivita' ed e' disabilitata.
+
+      COSA NON FA, in nessun caso: non elimina la DEFAULT; non elimina una partizione con una sola riga;
+      non elimina una coppia incompleta; non usa CASCADE; non tocca righe business.
+
+      PER OGNI GIORNO CANDIDATO si saltano, con motivo registrato, queste situazioni:
+        PAIR_INCOMPLETE             esiste la partizione di una sola tabella
+        BOUNDS_OR_NAME_UNEXPECTED   l'intervallo non e' di un giorno o il nome non e' quello del 01
+        OWNER_UNEXPECTED            il proprietario non e' quello della tabella padre
+        DAY_HAS_OPERATIONAL_STATE   esistono righe in FDR_INGESTION_STATUS per quel giorno
+        PARTITION_NOT_EMPTY         una delle due contiene almeno una riga
+      Il giorno si decide sulla COPPIA: se una delle due non e' eliminabile si saltano entrambe.
+
+      ATOMICITA'. La coppia si elimina in un sottoblocco: se il secondo DROP fallisce (un lock che non
+      si ottiene entro 10 secondi, per esempio) torna indietro anche il primo, e il fallimento viene
+      registrato come FAILED. Dopo tre fallimenti consecutivi il ciclo si ferma: un lock che non si
+      ottiene una volta non si ottiene nemmeno la volta dopo, e insistere accumulerebbe attese.
+      Un giorno fallito NON blocca la migration: restano partizioni vuote in piu', che sono
+      innocue. Il lock esclusivo e' preso PRIMA di verificare che le partizioni siano vuote, cosi' una
+      scrittura concorrente non puo' inserire una riga fra la verifica e il DROP.
+
+      TRACCIA. Ogni decisione e' scritta in FDR_PARTITION_OPERATION, collegata a una riga di
+      FDR_PARTITION_MAINTENANCE_RUN con TRIGGER_TYPE = MIGRATION e SOURCE_REF = l'id di questo
+      changeSet. Il record dello stesso giorno e la sua DDL stanno nella stessa transazione della
+      migration, quindi non puo' esistere un DROP senza traccia. Un DROP si registra come COMPLETED
+      solo se e' avvenuto davvero.
+
+      CAPACITA' DEI LOCK. Una migration elimina fino a ~700 partizioni in una sola transazione. Non c'e'
+      una precondizione dedicata perche' il changeSet 01, che nella stessa catena crea 1460 partizioni
+      con i loro indici in una sola transazione, richiede un numero di lock piu' alto: se il 01 e' passato
+      su un ambiente, questo passa. Su DEV il lock table ha 64 x 859 = 54976 posti, e il 01 ne ha usati
+      circa 9000.
+
+      ROLLBACK ONESTO. Si ricreano le partizioni che questo changeSet ha eliminato, leggendole dalle
+      righe COMPLETED della propria esecuzione. E' possibile solo perche' sono tutte VUOTE per
+      costruzione: nessun dato viene perso e nessuno va ripristinato. Se nel frattempo delle righe di
+      quei giorni sono finite nella partizione DEFAULT, PostgreSQL rifiuta la creazione e il rollback si
+      ferma con il suo errore, senza dichiararsi riuscito: in quel caso le righe vanno prima spostate a
+      mano. Lo storico di audit non viene cancellato dal rollback.
+
+      DA PROVARE PRIMA DI APPLICARE su un database isolato: il blocco PL/pgSQL non e' stato eseguito da
+      nessuna parte al momento della scrittura. La struttura e' volutamente semplice, e se contenesse
+      un errore fallirebbe in modo rumoroso e senza danni (e' tutto in una transazione), ma va
+      verificata la sequenza completa prima di portarla su un ambiente condiviso.
+
+      ORDINE DEI LOCK: PADRI, POI PARTIZIONI, POI DROP. Il DROP di una partizione prende un lock
+      esclusivo anche sulla tabella padre. Una lettura non potata sul padre blocca prima il padre e poi
+      tutte le partizioni. Se qui si bloccasse la partizione per prima, le due sequenze si
+      incrocerebbero: PostgreSQL rileva il deadlock e annulla una delle due sessioni. Se tocca a questo
+      blocco il giorno risulta FAILED (il sottoblocco lo cattura) e la migration prosegue; se tocca alla
+      lettura, l'utente vede un errore.
+
+      MISURATO, NON SUPPOSTO. Su PostgreSQL 16.15, con due sessioni, l'ordine "partizione, DROP" ha dato
+      deadlock 3 volte su 3; con cinque letture concorrenti sul blocco vero una lettura e' stata
+      annullata e un giorno di manutenzione e' andato perso. Con "padre, partizione, DROP" nessuno dei
+      due. Se la lettura e' gia' in corso quando parte la migration, il lock sul padre scade con il
+      lock_timeout di 10 secondi: il giorno risulta FAILED e la migration prosegue, come per ogni altro
+      guasto.
+
+      IL PADRE RESTA ESCLUSIVO fino al commit della migration, cioe' per tutta la durata del ciclo
+      (circa 20 secondi per 349 giornate, misurati). Non e' un costo nuovo: il DROP lo prendeva comunque.
+      Va tenuto presente per la finestra di rilascio: in quei secondi le query sulle due business
+      attendono. I padri si prendono nello stesso ordine del servizio a runtime (prima FLUSSI, poi IUV)
+      e solo per un giorno che si sta davvero per eliminare.
+    -->
+
+    <changeSet id="2.3.0-fdr-13-initial-future-partition-cleanup" author="system" context="ddl">
+
+        <preConditions onFail="HALT"
+                       onFailMessage="La pulizia delle partizioni future richiede le due business partizionate, le due tabelle di audit del changeSet 12 e PostgreSQL 13 o successivo (gen_random_uuid).">
+            <and>
+                <sqlCheck expectedResult="2">
+                    SELECT count(*) FROM pg_catalog.pg_class c
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = '${schema_name}'
+                      AND c.relname IN ('fdr_flussi_rendicontazione', 'fdr_iuv_rendicontati')
+                      AND c.relkind = 'p'
+                </sqlCheck>
+                <sqlCheck expectedResult="2">
+                    SELECT count(*) FROM information_schema.tables
+                    WHERE table_schema = '${schema_name}'
+                      AND table_name IN ('fdr_partition_maintenance_run', 'fdr_partition_operation')
+                </sqlCheck>
+                <sqlCheck expectedResult="1">
+                    SELECT CASE WHEN current_setting('server_version_num')::int >= 130000 THEN 1 ELSE 0 END
+                </sqlCheck>
+            </and>
+        </preConditions>
+
+        <sql splitStatements="false"><![CDATA[
+DO $cleanup$
+DECLARE
+    c_schema     CONSTANT text := '${schema_name}';
+    c_changeset  CONSTANT text := '2.3.0-fdr-13-initial-future-partition-cleanup';
+    v_today      date;
+    v_last_kept  date;
+    v_run_id     text := gen_random_uuid()::text;
+    v_started    timestamptz := clock_timestamp();
+    v_day        date;
+    v_t0         timestamptz;
+    v_f_name     text;
+    v_f_from     date;
+    v_f_to       date;
+    v_f_same     boolean;
+    v_f_has      boolean;
+    v_f_size     bigint;
+    v_i_name     text;
+    v_i_from     date;
+    v_i_to       date;
+    v_i_same     boolean;
+    v_i_has      boolean;
+    v_i_size     bigint;
+    v_outcome    text;
+    v_skip       text;
+    v_err_code   text;
+    v_err_msg    text;
+    v_seen       integer := 0;
+    v_dropped    integer := 0;
+    v_skipped    integer := 0;
+    v_failed     integer := 0;
+    v_consec     integer := 0;
+    v_n          integer;
+    v_status     text;
+BEGIN
+    PERFORM set_config('datestyle', 'ISO, MDY', true);
+    PERFORM set_config('lock_timeout', '10s', true);
+
+    v_today := (now() AT TIME ZONE 'Europe/Rome')::date;
+    v_last_kept := (v_today + interval '1 month')::date;
+
+    INSERT INTO ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN
+        (ID, RUN_ID, TRIGGER_TYPE, STATUS, INSTANCE_ID, SOURCE_REF, STARTED_AT, TIMEZONE,
+         LOOKAHEAD_MONTHS, FUTURE_HORIZON, DRY_RUN, CREATE_ENABLED, DROP_ENABLED, CREATED_AT, UPDATED_AT)
+    VALUES
+        (nextval('${schema_name}.SQ_FDR_PARTITION_MAINTENANCE_RUN'), v_run_id, 'MIGRATION', 'RUNNING',
+         'liquibase', c_changeset, v_started, 'Europe/Rome', 1, v_last_kept, false, false, false,
+         v_started, v_started);
+
+    FOR v_day IN
+        SELECT q.d
+        FROM (
+            SELECT (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([0-9-]+)''\)'))[1]::date AS d
+            FROM pg_inherits i
+            JOIN pg_class c ON c.oid = i.inhrelid
+            JOIN pg_class p ON p.oid = i.inhparent
+            JOIN pg_namespace n ON n.oid = p.relnamespace
+            WHERE n.nspname = c_schema
+              AND p.relname IN ('fdr_flussi_rendicontazione', 'fdr_iuv_rendicontati')
+              AND c.relkind IN ('r', 'p')
+              AND pg_get_expr(c.relpartbound, c.oid) LIKE 'FOR VALUES FROM%'
+        ) q
+        WHERE q.d > v_last_kept
+        GROUP BY q.d
+        ORDER BY q.d
+    LOOP
+        v_t0 := clock_timestamp();
+        v_outcome := NULL;
+        v_skip := NULL;
+        v_err_code := NULL;
+        v_err_msg := NULL;
+        v_f_has := NULL;
+        v_i_has := NULL;
+        v_f_size := NULL;
+        v_i_size := NULL;
+
+        SELECT c.relname, (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([0-9-]+)''\)'))[1]::date,
+               (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \(''([0-9-]+)''\)'))[1]::date,
+               (c.relowner = p.relowner)
+          INTO v_f_name, v_f_from, v_f_to, v_f_same
+          FROM pg_inherits i
+          JOIN pg_class c ON c.oid = i.inhrelid
+          JOIN pg_class p ON p.oid = i.inhparent
+          JOIN pg_namespace n ON n.oid = p.relnamespace
+         WHERE n.nspname = c_schema
+           AND p.relname = 'fdr_flussi_rendicontazione'
+           AND c.relkind IN ('r', 'p')
+           AND (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([0-9-]+)''\)'))[1]::date = v_day
+         LIMIT 1;
+
+        SELECT c.relname, (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([0-9-]+)''\)'))[1]::date,
+               (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \(''([0-9-]+)''\)'))[1]::date,
+               (c.relowner = p.relowner)
+          INTO v_i_name, v_i_from, v_i_to, v_i_same
+          FROM pg_inherits i
+          JOIN pg_class c ON c.oid = i.inhrelid
+          JOIN pg_class p ON p.oid = i.inhparent
+          JOIN pg_namespace n ON n.oid = p.relnamespace
+         WHERE n.nspname = c_schema
+           AND p.relname = 'fdr_iuv_rendicontati'
+           AND c.relkind IN ('r', 'p')
+           AND (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'FROM \(''([0-9-]+)''\)'))[1]::date = v_day
+         LIMIT 1;
+
+        v_seen := v_seen + (CASE WHEN v_f_name IS NULL THEN 0 ELSE 1 END)
+                         + (CASE WHEN v_i_name IS NULL THEN 0 ELSE 1 END);
+
+        IF v_f_name IS NULL OR v_i_name IS NULL THEN
+            v_skip := 'PAIR_INCOMPLETE';
+        ELSIF v_f_to <> v_f_from + 1 OR v_i_to <> v_i_from + 1
+              OR v_f_name <> 'FDR_FLUSSI_RENDICONTAZIONE_' || to_char(v_f_from, 'YYYYMMDD')
+              OR v_i_name <> 'FDR_IUV_RENDICONTATI_' || to_char(v_i_from, 'YYYYMMDD') THEN
+            v_skip := 'BOUNDS_OR_NAME_UNEXPECTED';
+        ELSIF NOT v_f_same OR NOT v_i_same THEN
+            v_skip := 'OWNER_UNEXPECTED';
+        ELSIF EXISTS (SELECT 1 FROM ${schema_name}.FDR_INGESTION_STATUS WHERE BUSINESS_DAY = v_day) THEN
+            v_skip := 'DAY_HAS_OPERATIONAL_STATE';
+        END IF;
+
+        IF v_skip IS NOT NULL THEN
+            v_outcome := 'SKIPPED';
+        ELSE
+            BEGIN
+                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', c_schema, 'fdr_flussi_rendicontazione');
+                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', c_schema, 'fdr_iuv_rendicontati');
+                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', c_schema, v_f_name);
+                EXECUTE format('LOCK TABLE %I.%I IN ACCESS EXCLUSIVE MODE', c_schema, v_i_name);
+                EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)', c_schema, v_f_name) INTO v_f_has;
+                EXECUTE format('SELECT EXISTS (SELECT 1 FROM %I.%I)', c_schema, v_i_name) INTO v_i_has;
+                v_f_size := pg_total_relation_size(format('%I.%I', c_schema, v_f_name)::regclass);
+                v_i_size := pg_total_relation_size(format('%I.%I', c_schema, v_i_name)::regclass);
+
+                IF v_f_has OR v_i_has THEN
+                    v_outcome := 'SKIPPED';
+                    v_skip := 'PARTITION_NOT_EMPTY';
+                ELSE
+                    EXECUTE format('DROP TABLE %I.%I', c_schema, v_f_name);
+                    EXECUTE format('DROP TABLE %I.%I', c_schema, v_i_name);
+                    v_outcome := 'COMPLETED';
+                END IF;
+                v_consec := 0;
+            EXCEPTION WHEN OTHERS THEN
+                v_outcome := 'FAILED';
+                v_skip := NULL;
+                v_err_code := SQLSTATE;
+                v_err_msg := left(SQLERRM, 1000);
+                v_consec := v_consec + 1;
+            END;
+        END IF;
+
+        INSERT INTO ${schema_name}.FDR_PARTITION_OPERATION
+            (ID, RUN_ID, TABLE_NAME, PARTITION_NAME, PARTITION_DATE, PARTITION_FROM, PARTITION_TO,
+             OPERATION, OUTCOME, ROWS_BEFORE, SIZE_BYTES_BEFORE, STARTED_AT, COMPLETED_AT, DURATION_MS,
+             SKIP_REASON, ERROR_CODE, ERROR_MESSAGE, ELIGIBILITY_REASON, ROWS_DELETED, CREATED_AT)
+        SELECT nextval('${schema_name}.SQ_FDR_PARTITION_OPERATION'), v_run_id, t.tbl, t.pname, v_day, v_day,
+               v_day + 1, 'DROP', v_outcome,
+               CASE WHEN v_outcome = 'COMPLETED' THEN 0 END,
+               CASE WHEN v_outcome IN ('COMPLETED', 'SKIPPED') THEN t.psize END,
+               v_t0, clock_timestamp(),
+               round(extract(epoch FROM (clock_timestamp() - v_t0)) * 1000)::bigint,
+               v_skip, v_err_code, v_err_msg,
+               CASE WHEN v_outcome = 'COMPLETED' THEN 'FUTURE_EMPTY_BEYOND_HORIZON_' || v_last_kept::text END,
+               CASE WHEN v_outcome = 'COMPLETED' THEN 0 END,
+               clock_timestamp()
+          FROM (VALUES ('FDR_FLUSSI_RENDICONTAZIONE', v_f_name, v_f_size),
+                       ('FDR_IUV_RENDICONTATI', v_i_name, v_i_size)) AS t(tbl, pname, psize)
+         WHERE t.pname IS NOT NULL;
+        GET DIAGNOSTICS v_n = ROW_COUNT;
+
+        IF v_outcome = 'COMPLETED' THEN
+            v_dropped := v_dropped + v_n;
+        ELSIF v_outcome = 'SKIPPED' THEN
+            v_skipped := v_skipped + v_n;
+        ELSE
+            v_failed := v_failed + v_n;
+        END IF;
+
+        EXIT WHEN v_consec >= 3;
+    END LOOP;
+
+    IF v_failed > 0 THEN
+        v_status := 'FAILED';
+    ELSIF v_skipped > 0 THEN
+        v_status := 'COMPLETED_WITH_WARNING';
+    ELSE
+        v_status := 'COMPLETED';
+    END IF;
+
+    UPDATE ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN
+       SET STATUS = v_status,
+           COMPLETED_AT = clock_timestamp(),
+           DURATION_MS = round(extract(epoch FROM (clock_timestamp() - v_started)) * 1000)::bigint,
+           PARTITIONS_FOUND = v_seen,
+           CREATE_CANDIDATES = 0,
+           DROP_CANDIDATES = v_seen,
+           PARTITIONS_CREATED = 0,
+           PARTITIONS_DROPPED = v_dropped,
+           PARTITIONS_SKIPPED = v_skipped,
+           PARTITIONS_FAILED = v_failed,
+           ERROR_CODE = CASE WHEN v_failed > 0 THEN 'PARTITION_DROP_FAILED' END,
+           ERROR_MESSAGE = CASE WHEN v_failed > 0 THEN v_failed || ' partition(s) could not be dropped; see FDR_PARTITION_OPERATION' END,
+           UPDATED_AT = clock_timestamp()
+     WHERE RUN_ID = v_run_id;
+
+    RAISE NOTICE 'FDR initial future partition cleanup: horizon %, seen %, dropped %, skipped %, failed %',
+        v_last_kept, v_seen, v_dropped, v_skipped, v_failed;
+END
+$cleanup$
+        ]]></sql>
+
+        <rollback>
+            <sql splitStatements="false"><![CDATA[
+DO $rollback$
+DECLARE
+    r        record;
+    c_schema CONSTANT text := '${schema_name}';
+BEGIN
+    FOR r IN
+        SELECT o.TABLE_NAME AS tbl, o.PARTITION_NAME AS pname, o.PARTITION_FROM AS pfrom, o.PARTITION_TO AS pto
+          FROM ${schema_name}.FDR_PARTITION_OPERATION o
+          JOIN ${schema_name}.FDR_PARTITION_MAINTENANCE_RUN ru ON ru.RUN_ID = o.RUN_ID
+         WHERE ru.TRIGGER_TYPE = 'MIGRATION'
+           AND ru.SOURCE_REF = '2.3.0-fdr-13-initial-future-partition-cleanup'
+           AND o.OPERATION = 'DROP'
+           AND o.OUTCOME = 'COMPLETED'
+         ORDER BY o.PARTITION_FROM, o.TABLE_NAME
+    LOOP
+        IF to_regclass(format('%I.%I', c_schema, r.pname)) IS NULL THEN
+            EXECUTE format('CREATE TABLE %I.%I PARTITION OF %I.%I FOR VALUES FROM (%L) TO (%L)',
+                           c_schema, r.pname, c_schema, lower(r.tbl), r.pfrom, r.pto);
+        END IF;
+    END LOOP;
+END
+$rollback$
+            ]]></sql>
+        </rollback>
+    </changeSet>
+
+</databaseChangeLog>

@@ -1,4 +1,4 @@
-name: Toggle / Set Run Mode
+name: Toggle / Accendi e spegni i sottosistemi
 
 on:
   workflow_dispatch:
@@ -11,19 +11,27 @@ on:
           - dev
           - uat
           - prod
-      mode:
-        required: true
-        type: choice
-        description: Run mode (what runs)
-        default: BOTH
-        options:
-          - INGESTOR
-          - MASSIVE_SEARCH
-          - BOTH
       enabled:
         required: true
         type: choice
-        description: Scheduler on/off (stop = false)
+        description: Scheduler on/off - pausa generale, a false non gira niente
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
+      ingestion_enabled:
+        required: true
+        type: choice
+        description: 'Ingestione ADX (position, token, transfer, extra info, eventi, riconciliazione)'
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
+      fdr_enabled:
+        required: true
+        type: choice
+        description: 'FDR (daily, poller comandi, poller retry)'
+        default: 'true'
         options:
           - 'true'
           - 'false'
@@ -41,7 +49,40 @@ jobs:
     name: Set run mode
     environment: ${{ inputs.environment }}
     steps:
-      # SENZA QUESTO PASSO IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambia
+      # Non esiste piu' una combinazione IMPOSSIBILE, ed e' il punto della semplificazione: i tre
+      # sottosistemi sono indipendenti e qualunque incrocio e' legittimo. Restano due situazioni
+      # che vale la pena segnalare senza bloccare - bloccare impedirebbe di mettere in pausa un
+      # ambiente, che e' proprio una delle cose per cui questo workflow esiste.
+      #
+      # Cosa NON si puo' spegnere da qui, e non e' una dimenticanza: manutenzione e anagrafiche.
+      # Non scrivono dato business e sul database fanno spazio invece di consumarlo, quindi non
+      # c'e' motivo di fermarle. Stavano nel gruppo dell'ingestione, ed e' il motivo per cui
+      # spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+      - name: Check the requested combination
+        shell: bash
+        env:
+          SCHEDULER: ${{ inputs.enabled }}
+          INGESTION: ${{ inputs.ingestion_enabled }}
+          FDR: ${{ inputs.fdr_enabled }}
+        run: |
+          set -euo pipefail
+
+          if [ "$SCHEDULER" != "true" ]; then
+            if [ "$INGESTION" = "true" ] || [ "$FDR" = "true" ]; then
+              echo "::warning::Scheduler spento: ne' ingestione ne' FDR verranno pianificati,"
+              echo "::warning::qualunque cosa dicano i loro interruttori. E' una pausa generale."
+            fi
+            echo "::notice::Pausa generale: il job store resta intatto e riaccendendo si ritrova cio' che c'era."
+          fi
+
+          if [ "$SCHEDULER" = "true" ] && [ "$INGESTION" != "true" ] && [ "$FDR" != "true" ]; then
+            echo "::warning::Ingestione ADX e FDR entrambe spente: restano attive solo manutenzione,"
+            echo "::warning::anagrafiche e ricerca massiva. Nessun dato nuovo entrera' in banca dati."
+          fi
+
+          echo "Combinazione accettata."
+
+      # SENZA QUESTI DUE PASSI IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambia
       # modalita', la pipeline passa verde, e l'ingestor continua a girare.
       #
       # APP_MODE e SCHEDULER_ENABLED vivono in envConfig, cioe' in una ConfigMap che il Deployment
@@ -76,8 +117,9 @@ jobs:
           helm_upgrade_options: >-
             --debug
             --set microservice-chart.azure.workloadIdentityClientId=${{ vars.WORKLOAD_IDENTITY_ID }}
-            --set-string microservice-chart.envConfig.APP_MODE=${{ inputs.mode }}
             --set-string microservice-chart.envConfig.SCHEDULER_ENABLED=${{ inputs.enabled }}
+            --set-string microservice-chart.envConfig.INGESTION_ENABLED=${{ inputs.ingestion_enabled }}
+            --set-string microservice-chart.envConfig.FDR_ENABLED=${{ inputs.fdr_enabled }}
             --set-string microservice-chart.podAnnotations.rolloutTrigger=${{ steps.rollout.outputs.timestamp }}
           timeout: '10m0s'
 
@@ -127,10 +169,15 @@ jobs:
       - name: Log status
         shell: bash
         run: |
-          echo "Environment:        ${{ inputs.environment }}"
-          echo "APP_MODE:           ${{ inputs.mode }}"
-          echo "SCHEDULER_ENABLED:  ${{ inputs.enabled }}"
-          echo "Rollout trigger:    ${{ steps.rollout.outputs.timestamp }}"
+          echo "Environment:             ${{ inputs.environment }}"
+          echo "SCHEDULER_ENABLED:       ${{ inputs.enabled }}            (pausa generale)"
+          echo "INGESTION_ENABLED:       ${{ inputs.ingestion_enabled }}            (6 job ADX)"
+          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}            (3 job FDR)"
+          echo "Rollout trigger:         ${{ steps.rollout.outputs.timestamp }}"
           echo ""
-          echo "I pod sono stati sostituiti e sono pronti: la modalita' si applica all'avvio,"
-          echo "quindi un toggle senza rollout non avrebbe alcun effetto sul processo in esecuzione."
+          echo "Sempre attivi a scheduler acceso, senza interruttore: anagrafiche, pulizia staging,"
+          echo "pulizia execution log, pulizia metadata batch, pulizia token registry, ANALYZE.""
+          echo ""
+          echo "I pod sono stati sostituiti e sono pronti: modalita' e interruttori si applicano"
+          echo "all'avvio, quindi un toggle senza rollout non avrebbe alcun effetto sul processo"
+          echo "in esecuzione. Questi sono i valori effettivi, non un'intenzione."

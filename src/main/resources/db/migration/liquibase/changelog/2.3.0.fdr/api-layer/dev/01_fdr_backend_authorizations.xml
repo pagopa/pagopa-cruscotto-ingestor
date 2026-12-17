@@ -1,0 +1,314 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+  xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+  <!--
+    Autorizzazioni delle API FDR, ambiente dev.
+
+    Non servono all'Ingestor, che non espone endpoint FDR: servono al BACKEND, che su queste righe
+    decide chi puo' chiamare cosa. Vivono qui perche' la catena Liquibase dello schema e' una sola.
+
+    PERCHE' TRE FILE E NON UNO. E' la stessa ragione per cui esistono in tre copie i file di
+    1.0.0/api-layer: i gruppi AD hanno nomi diversi per ambiente - cambia il prefisso
+    pagopa-<d|u|p>- - e i loro CO_ID NON sono portabili. Su dev i tre gruppi PRN sono 1, 3 e 4,
+    mentre 4240 e 4243 - gli id cablati nei DELETE della linea 1.0.0 - sono tutt'altri gruppi
+    (psp-amministrativa e payments-amministrativa). Associare la funzione a un id cablato avrebbe
+    due esiti, entrambi cattivi: una violazione di foreign key, che almeno si vede, oppure il
+    permesso concesso al gruppo sbagliato, che in materia di autorizzazioni e' il difetto peggiore
+    perche' e' silenzioso. Qui i gruppi si risolvono per NOME, come fa il file 03 della linea
+    precedente.
+
+    L'id del changeSet e' identico nei tre file: l'identita' Liquibase e' (id, author, filename), e
+    il filename porta gia' l'ambiente. Il master include un solo file per contesto, quindi ne gira
+    sempre e soltanto uno.
+
+    ==========================================================================================
+    IL BLOCCO DI ID 20000+ VA DIFESO DALLE SEQUENZE, E QUESTA E' LA PARTE NON OVVIA.
+
+    Quando le righe le scrive una migration gli identificativi sono espliciti, ma quando le crea
+    l'APPLICAZIONE vengono da SQCRUSC8_AUTHPERM e SQCRUSC8_AUTHFUNC. La linea 1.0.0 ha riservato
+    staticamente 19000-19006 e ha poi spinto entrambe le sequenze con "RESTART WITH 20000", per
+    lasciare libero il blocco successivo.
+
+    Quel blocco successivo e' ESATTAMENTE questo. Verificato su dev prima di scrivere il file:
+    entrambe le sequenze avevano last_value=20000 e is_called=false, cioe' la prossima nextval()
+    avrebbe restituito 20000 - il primo id che questo changeSet rivendica. Le due cose sarebbero
+    entrate in collisione, in uno dei due versi:
+
+      - migration prima, applicazione dopo  -> violazione di chiave primaria quando il backend
+                                               crea il suo primo permesso;
+      - applicazione prima, migration dopo  -> la NOT EXISTS su CO_ID salta l'INSERT, il permesso
+                                               FDR non nasce, e un collegamento cablato come
+                                               "SELECT 20000, 20000" legherebbe alla funzione FDR
+                                               un permesso DI QUALCUN ALTRO. Silenzioso.
+
+    Da qui le due difese, che vanno lette insieme:
+
+      1. i collegamenti si risolvono per TE_NOME e mai per id cablato, come fa 1.0.0/02. Un INSERT
+         saltato non puo' piu' tradursi in un collegamento sbagliato: al massimo in un collegamento
+         mancante, che il changeSet di verifica qui sotto trasforma in un errore di migration;
+      2. in coda, le due sequenze vengono spinte oltre il blocco riservato. NON si usa
+         "RESTART WITH", che riporterebbe INDIETRO una sequenza gia' andata oltre - e una sequenza
+         che torna indietro significa violazioni di chiave primaria mesi dopo, lontano dalla causa.
+         setval(..., GREATEST(last_value, N)) e' monotono: puo' solo spostare in avanti.
+
+    Le sequenze NON sono transazionali: ne' il ROLLBACK di una transazione ne' il rollback di
+    questo changeSet le riporta dov'erano. E' voluto - restare sopra il blocco riservato e'
+    desiderabile in ogni caso, anche dopo un rollback dei dati.
+    ==========================================================================================
+
+    Ogni INSERT e' protetto da NOT EXISTS su CO_ID oppure TE_NOME, come gli altri file di questa
+    famiglia: serve se qualcuno avesse gia' applicato la SQL a mano, che e' il modo in cui questo
+    contenuto e' arrivato.
+  -->
+  <changeSet id="20261127120000-1" author="system" context="dml">
+    <validCheckSum>ANY</validCheckSum>
+    <sql splitStatements="true" stripComments="true">
+
+      -- Permessi, uno per operazione esposta dal backend FDR.
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20000, 'FDR_SEARCH_FLOWS', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20000 OR TE_NOME = 'FDR_SEARCH_FLOWS'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20001, 'FDR_GET_FLOW_REVISION', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20001 OR TE_NOME = 'FDR_GET_FLOW_REVISION'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20002, 'FDR_SEARCH_REVISION_PAYMENTS', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20002 OR TE_NOME = 'FDR_SEARCH_REVISION_PAYMENTS'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20003, 'FDR_EXPORT_FLOW_REVISION', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20003 OR TE_NOME = 'FDR_EXPORT_FLOW_REVISION'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20004, 'FDR_SEARCH_OCCURRENCES_BY_IUV', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20004 OR TE_NOME = 'FDR_SEARCH_OCCURRENCES_BY_IUV'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20005, 'FDR_SEARCH_OCCURRENCES_BY_IUR', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20005 OR TE_NOME = 'FDR_SEARCH_OCCURRENCES_BY_IUR'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20006, 'FDR_REQUEST_REINGESTION', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20006 OR TE_NOME = 'FDR_REQUEST_REINGESTION'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20007, 'FDR_LIST_REINGESTIONS', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20007 OR TE_NOME = 'FDR_LIST_REINGESTIONS'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20008, 'FDR_GET_REINGESTION', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20008 OR TE_NOME = 'FDR_GET_REINGESTION'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20009, 'FDR_LIST_INGESTION_DAYS', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20009 OR TE_NOME = 'FDR_LIST_INGESTION_DAYS'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20010, 'FDR_GET_INGESTION_DAY', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20010 OR TE_NOME = 'FDR_GET_INGESTION_DAY'
+      );
+
+      INSERT INTO ${database.defaultSchemaName}.AUTH_PERMISSION (CO_ID, TE_NOME, TE_MODULO)
+      SELECT 20011, 'FDR_SEARCH_INGESTION_EVENTS', 'GTW'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_PERMISSION
+        WHERE CO_ID = 20011 OR TE_NOME = 'FDR_SEARCH_INGESTION_EVENTS'
+      );
+
+      -- Funzione applicativa che li raggruppa: e' questa che si assegna ai gruppi.
+      INSERT INTO ${database.defaultSchemaName}.AUTH_FUNCTION (CO_ID, TE_NOME, TE_MODULO, TE_DESCRIZIONE)
+      SELECT 20000, 'FDR_RESOURCE', 'GTW', 'Funzioni di gestione API FDR'
+      WHERE NOT EXISTS (
+        SELECT 1 FROM ${database.defaultSchemaName}.AUTH_FUNCTION
+        WHERE CO_ID = 20000 OR TE_NOME = 'FDR_RESOURCE'
+      );
+
+      -- Tutti i permessi FDR dentro la funzione, risolti per NOME su ENTRAMBI i lati: se
+      -- un INSERT di sopra e' stato saltato perche' la riga esisteva gia' con un altro
+      -- id, il collegamento punta comunque alla riga giusta.
+      INSERT INTO ${database.defaultSchemaName}.AUTH_FUN_AUTH_PERM (CO_AUTH_FUNCTION_ID, CO_AUTH_PERMISSION_ID)
+      SELECT f.CO_ID, p.CO_ID
+      FROM ${database.defaultSchemaName}.AUTH_FUNCTION f, ${database.defaultSchemaName}.AUTH_PERMISSION p
+      WHERE f.TE_NOME = 'FDR_RESOURCE'
+        AND p.TE_NOME IN (
+          'FDR_SEARCH_FLOWS',
+          'FDR_GET_FLOW_REVISION',
+          'FDR_SEARCH_REVISION_PAYMENTS',
+          'FDR_EXPORT_FLOW_REVISION',
+          'FDR_SEARCH_OCCURRENCES_BY_IUV',
+          'FDR_SEARCH_OCCURRENCES_BY_IUR',
+          'FDR_REQUEST_REINGESTION',
+          'FDR_LIST_REINGESTIONS',
+          'FDR_GET_REINGESTION',
+          'FDR_LIST_INGESTION_DAYS',
+          'FDR_GET_INGESTION_DAY',
+          'FDR_SEARCH_INGESTION_EVENTS'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ${database.defaultSchemaName}.AUTH_FUN_AUTH_PERM x
+          WHERE x.CO_AUTH_FUNCTION_ID = f.CO_ID AND x.CO_AUTH_PERMISSION_ID = p.CO_ID
+        );
+
+      -- Associazione ai gruppi, risolti per NOME e non per id: vedi il commento in testa.
+      -- Se in questo ambiente un gruppo non esiste, la sua riga non viene creata.
+      INSERT INTO ${database.defaultSchemaName}.AUTH_GROUP_AUTH_FUNC (CO_AUTH_GROUP_ID, CO_AUTH_FUNCTION_ID)
+      SELECT g.CO_ID, f.CO_ID
+      FROM ${database.defaultSchemaName}.AUTH_GROUP g, ${database.defaultSchemaName}.AUTH_FUNCTION f
+      WHERE f.TE_NOME = 'FDR_RESOURCE'
+        AND g.TE_NOME IN (
+          'pagopa-d-adgroup-smo-kpi-prn-amministrativa',
+          'pagopa-d-adgroup-smo-kpi-prn-dispositiva',
+          'pagopa-d-adgroup-smo-kpi-prn-informativa'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM ${database.defaultSchemaName}.AUTH_GROUP_AUTH_FUNC x
+          WHERE x.CO_AUTH_GROUP_ID = g.CO_ID AND x.CO_AUTH_FUNCTION_ID = f.CO_ID
+        );
+
+      -- Sequenze spinte oltre il blocco riservato: vedi il commento in testa. Monotone.
+      SELECT setval('${database.defaultSchemaName}.SQCRUSC8_AUTHPERM', GREATEST(last_value, 21000))
+      FROM ${database.defaultSchemaName}.SQCRUSC8_AUTHPERM;
+
+      SELECT setval('${database.defaultSchemaName}.SQCRUSC8_AUTHFUNC', GREATEST(last_value, 21000))
+      FROM ${database.defaultSchemaName}.SQCRUSC8_AUTHFUNC;
+
+    </sql>
+
+    <!-- Rollback in ordine INVERSO alle dipendenze: prima le associazioni ai gruppi, poi
+         i collegamenti ai permessi, poi la funzione, infine i permessi. Le FK sono
+         NO ACTION, quindi cancellare un permesso ancora collegato fallirebbe.
+
+         Si cancella per NOME e non per intervallo di id, per lo stesso motivo per cui si
+         inserisce per nome: un BETWEEN 20000 AND 20011 cancellerebbe righe altrui se quel
+         blocco fosse finito a qualcun altro. Le sequenze non tornano indietro: vedi il
+         commento in testa. -->
+    <rollback>
+      <sql splitStatements="true" stripComments="true">
+        DELETE FROM ${database.defaultSchemaName}.AUTH_GROUP_AUTH_FUNC
+        WHERE CO_AUTH_FUNCTION_ID IN (
+          SELECT CO_ID FROM ${database.defaultSchemaName}.AUTH_FUNCTION WHERE TE_NOME = 'FDR_RESOURCE'
+        );
+
+        DELETE FROM ${database.defaultSchemaName}.AUTH_FUN_AUTH_PERM
+        WHERE CO_AUTH_FUNCTION_ID IN (
+          SELECT CO_ID FROM ${database.defaultSchemaName}.AUTH_FUNCTION WHERE TE_NOME = 'FDR_RESOURCE'
+        )
+        OR CO_AUTH_PERMISSION_ID IN (
+          SELECT CO_ID FROM ${database.defaultSchemaName}.AUTH_PERMISSION WHERE TE_NOME IN (
+            'FDR_SEARCH_FLOWS',
+            'FDR_GET_FLOW_REVISION',
+            'FDR_SEARCH_REVISION_PAYMENTS',
+            'FDR_EXPORT_FLOW_REVISION',
+            'FDR_SEARCH_OCCURRENCES_BY_IUV',
+            'FDR_SEARCH_OCCURRENCES_BY_IUR',
+            'FDR_REQUEST_REINGESTION',
+            'FDR_LIST_REINGESTIONS',
+            'FDR_GET_REINGESTION',
+            'FDR_LIST_INGESTION_DAYS',
+            'FDR_GET_INGESTION_DAY',
+            'FDR_SEARCH_INGESTION_EVENTS'
+          )
+        );
+
+        DELETE FROM ${database.defaultSchemaName}.AUTH_FUNCTION WHERE TE_NOME = 'FDR_RESOURCE';
+
+        DELETE FROM ${database.defaultSchemaName}.AUTH_PERMISSION WHERE TE_NOME IN (
+          'FDR_SEARCH_FLOWS',
+          'FDR_GET_FLOW_REVISION',
+          'FDR_SEARCH_REVISION_PAYMENTS',
+          'FDR_EXPORT_FLOW_REVISION',
+          'FDR_SEARCH_OCCURRENCES_BY_IUV',
+          'FDR_SEARCH_OCCURRENCES_BY_IUR',
+          'FDR_REQUEST_REINGESTION',
+          'FDR_LIST_REINGESTIONS',
+          'FDR_GET_REINGESTION',
+          'FDR_LIST_INGESTION_DAYS',
+          'FDR_GET_INGESTION_DAY',
+          'FDR_SEARCH_INGESTION_EVENTS'
+        );
+      </sql>
+    </rollback>
+  </changeSet>
+
+  <!--
+    VERIFICA, e non e' cerimonia: e' l'unico punto in cui un cablaggio incompleto smette di
+    essere silenzioso.
+
+    Tutti gli INSERT di sopra sono condizionati. Se uno viene saltato - un id gia' occupato
+    da un'altra riga, un nome gia' esistente altrove - la migration passa verde e il backend
+    si ritrova una funzione FDR a cui manca un permesso: l'utente vedra' un 403 su UNA
+    chiamata, settimane dopo, senza che nulla colleghi le due cose.
+
+    onFail HALT perche' in materia di autorizzazioni una migration fallita e' molto meno
+    grave di un permesso concesso a meta': la prima si vede subito e si corregge, la
+    seconda no.
+
+    Il corpo e' un no-op: il lavoro lo fa la precondizione, e Liquibase pretende almeno un
+    change per changeSet.
+  -->
+  <changeSet id="20261127120000-2" author="system" context="dml">
+    <validCheckSum>ANY</validCheckSum>
+    <preConditions onFail="HALT"
+                   onFailMessage="Cablaggio FDR incompleto: la funzione FDR_RESOURCE non raggruppa i 12 permessi attesi. Verificare se gli id 20000-20011 o i nomi FDR_ erano gia' occupati.">
+      <sqlCheck expectedResult="12">
+        SELECT count(*) FROM ${database.defaultSchemaName}.AUTH_FUN_AUTH_PERM fap
+        JOIN ${database.defaultSchemaName}.AUTH_FUNCTION f ON f.CO_ID = fap.CO_AUTH_FUNCTION_ID
+        JOIN ${database.defaultSchemaName}.AUTH_PERMISSION p ON p.CO_ID = fap.CO_AUTH_PERMISSION_ID
+        WHERE f.TE_NOME = 'FDR_RESOURCE' AND p.TE_NOME IN (
+          'FDR_SEARCH_FLOWS',
+          'FDR_GET_FLOW_REVISION',
+          'FDR_SEARCH_REVISION_PAYMENTS',
+          'FDR_EXPORT_FLOW_REVISION',
+          'FDR_SEARCH_OCCURRENCES_BY_IUV',
+          'FDR_SEARCH_OCCURRENCES_BY_IUR',
+          'FDR_REQUEST_REINGESTION',
+          'FDR_LIST_REINGESTIONS',
+          'FDR_GET_REINGESTION',
+          'FDR_LIST_INGESTION_DAYS',
+          'FDR_GET_INGESTION_DAY',
+          'FDR_SEARCH_INGESTION_EVENTS'
+        )
+      </sqlCheck>
+    </preConditions>
+    <sql>SELECT 1;</sql>
+    <rollback/>
+  </changeSet>
+
+</databaseChangeLog>

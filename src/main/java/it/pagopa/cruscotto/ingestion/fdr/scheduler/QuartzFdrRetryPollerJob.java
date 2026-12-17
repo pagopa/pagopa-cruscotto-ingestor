@@ -1,0 +1,34 @@
+package it.pagopa.cruscotto.ingestion.fdr.scheduler;
+
+import it.pagopa.cruscotto.ingestion.fdr.workflow.FdrRetryService;
+import org.quartz.DisallowConcurrentExecution;
+import org.quartz.JobExecutionContext;
+import org.quartz.JobExecutionException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.scheduling.quartz.QuartzJobBean;
+import org.springframework.stereotype.Component;
+
+/**
+ * Riprende le giornate il cui tentativo successivo e' scaduto.
+ *
+ * <p>Separato dal poller dei comandi perche' risponde a una domanda diversa — "c'e' qualcosa da
+ * riprendere?" invece di "c'e' qualcosa da fare?" — e perche' i due hanno ritmi diversi: i comandi
+ * vanno raccolti in fretta, i retry rispettano l'attesa scritta a database (mezz'ora).
+ */
+@Component
+@ConditionalOnProperty(prefix = "fdr", name = "enabled", havingValue = "true")
+@DisallowConcurrentExecution
+public class QuartzFdrRetryPollerJob extends QuartzJobBean {
+
+    @Autowired
+    private FdrRetryService retryService;
+
+    @Autowired
+    private FdrQuartzJobExecutor jobExecutor;
+
+    @Override
+    protected void executeInternal(JobExecutionContext context) throws JobExecutionException {
+        jobExecutor.run("FDR_RETRY", () -> retryService.pollAndRetry());
+    }
+}

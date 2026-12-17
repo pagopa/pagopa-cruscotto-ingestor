@@ -18,20 +18,28 @@ import java.util.Map;
 public class RunModeInfoContributor implements InfoContributor {
 
     private final AppModeProperties appModeProperties;
+    private final it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties;
+    private final it.pagopa.cruscotto.ingestion.massivesearch.config.MassiveSearchProperties massiveSearchProperties;
     private final Scheduler scheduler;
 
-    public RunModeInfoContributor(AppModeProperties appModeProperties, Scheduler scheduler) {
+    public RunModeInfoContributor(AppModeProperties appModeProperties,
+                                  it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties,
+                                  it.pagopa.cruscotto.ingestion.massivesearch.config.MassiveSearchProperties massiveSearchProperties,
+                                  Scheduler scheduler) {
         this.appModeProperties = appModeProperties;
+        this.fdrProperties = fdrProperties;
+        this.massiveSearchProperties = massiveSearchProperties;
         this.scheduler = scheduler;
     }
 
     @Override
     public void contribute(Info.Builder builder) {
         Map<String, Object> runMode = new LinkedHashMap<>();
-        runMode.put("mode", appModeProperties.getMode());
-        runMode.put("schedulerEnabled", appModeProperties.isSchedulerEnabled());
+        boolean schedulerEnabled = appModeProperties.isSchedulerEnabled();
+        runMode.put("schedulerEnabled", schedulerEnabled);
         runMode.put("ingestionActive", appModeProperties.ingestionActive());
-        runMode.put("massiveSearchActive", appModeProperties.massiveSearchActive());
+        runMode.put("fdrActive", schedulerEnabled && fdrProperties.isEnabled());
+        runMode.put("massiveSearchActive", schedulerEnabled && massiveSearchProperties.getScheduler().isEnabled());
         runMode.put("schedulerRunning", schedulerRunning());
         builder.withDetail("runMode", runMode);
     }

@@ -1,0 +1,104 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <!--
+      Master della release 2.3.x, che introduce il bounded context FDR (Flussi di Rendicontazione).
+
+      FORMA CUMULATIVA, come la 2.0.0 fa con la 1.0.0: includendo il master precedente, applicare la
+      2.3.0 su un database vuoto provvisiona l'intero schema, e applicarla su un database esistente
+      aggiunge solo cio' che manca. Non e' una scelta di stile: e' il modo in cui il master viene
+      selezionato a runtime (LiquibaseConfiguration costruisce il path da application.liquibase.dbVersion)
+      e nel workflow di migration (input db_version). Esiste un solo master attivo per volta, quindi
+      deve contenere tutto.
+
+      Le migration precedenti NON sono toccate: db.changelog-master-2.0.0.xml e i suoi include restano
+      esattamente com'erano, quindi nessun checksum gia' applicato cambia e l'ordine resta deterministico.
+    -->
+    <include file="db.changelog-master-2.0.0.xml" relativeToChangelogFile="true"/>
+
+    <!-- FDR (Flussi di Rendicontazione) - bounded context introdotto dalla 2.3.x: due tabelle
+         business partizionate per giorno e tre tabelle operative (richiesta, stato della giornata,
+         audit). Nulla qui tocca l'ingestion ADX o la ricerca massiva. -->
+    <include file="2.3.0.fdr/01_fdr_business_schema.xml" relativeToChangelogFile="true"/>
+    <include file="2.3.0.fdr/02_fdr_operational_schema.xml" relativeToChangelogFile="true"/>
+
+    <!-- UNIQUE_ID a VARCHAR(36) su conferma del cliente: changeSet a parte perche' il 01 e' gia'
+         applicato e modificarlo ne cambierebbe il checksum. -->
+    <include file="2.3.0.fdr/03_fdr_unique_id_length.xml" relativeToChangelogFile="true"/>
+
+    <!-- CAUSALE e INT_PSP allargate: i dati reali di produzione non entravano nei limiti del
+         modello cliente, e le righe fuori limite sarebbero andate perse. Stesso motivo del 03 per
+         cui e' un changeSet nuovo e non una modifica del 01. -->
+    <include file="2.3.0.fdr/04_fdr_business_string_lengths.xml" relativeToChangelogFile="true"/>
+
+    <!-- CAUSALE torna a 30 su decisione del cliente, che ha preferito troncare in ingestione
+         anziche' allargare la colonna. INT_PSP resta a 35. -->
+    <include file="2.3.0.fdr/05_fdr_causale_length.xml" relativeToChangelogFile="true"/>
+
+    <!-- REQUESTED_FROM/TO nullable: una REINGESTION puo' riguardare giornate sparse, che un
+         intervallo rappresenterebbe male. Il perimetro autorevole sono gli status del batch. -->
+    <include file="2.3.0.fdr/06_fdr_batch_requested_range_nullable.xml" relativeToChangelogFile="true"/>
+
+    <!-- FDR_INGESTION_FILE: la quarta tabella operativa. Il cliente ha scelto di non avere staging
+         business FDR e ha chiesto al suo posto di registrare, per ogni file, la giornata, il nome
+         del blob e i conteggi. Non e' uno staging e non e' un checkpoint di ripresa. -->
+    <include file="2.3.0.fdr/07_fdr_ingestion_file.xml" relativeToChangelogFile="true"/>
+
+    <!-- Separazione operativa: FDR non usa piu' STG_INGEST_ERROR ne' INGEST_EXECUTION_LOG. Via i
+         due riferimenti allo staging da EVENT, e al posto della liveness presa in prestito dal
+         vecchio ingestor un lease sulla giornata - token, scadenza e pod - su entrambe le righe
+         STATUS, che e' l'unita' reale di lavoro. -->
+    <include file="2.3.0.fdr/08_fdr_operational_decoupling.xml" relativeToChangelogFile="true"/>
+
+    <!-- INGESTED_AT sulle due business: quando ABBIAMO SCRITTO la riga, che non e' ne' la giornata
+         FDR (DATE_INSERTED) ne' l'orario del sorgente (INSERTED_TIMESTAMP). Senza, una giornata
+         ingerita due volte lascia righe indistinguibili. E' l'unica colonna di quelle tabelle che
+         non viene dal file, e l'unica con il fuso. -->
+    <include file="2.3.0.fdr/09_fdr_business_ingested_at.xml" relativeToChangelogFile="true"/>
+
+    <!-- I tre identificativi tecnici delle anagrafiche SERT, ACCANTO ai codici sorgente e non al
+         loro posto: nessuna FK fisica, perche' il job anagrafico cancella fisicamente le PA
+         assenti dalla master ADX e un vincolo bloccherebbe quella cancellazione o cancellerebbe
+         dato business. Vedi il commento in testa al changeSet. -->
+    <include file="2.3.0.fdr/10_fdr_business_anag_ids.xml" relativeToChangelogFile="true"/>
+
+    <!-- Modello finale: via i codici sorgente, restano i soli identificativi tecnici. E' l'unico
+         changeSet distruttivo del modulo e il suo rollback NON ripristina i valori: e' protetto da
+         precondizioni che pretendono il 10 applicato e le due business vuote, perche' applicarlo
+         su righe esistenti perderebbe i codici senza che nulla lo segnali. -->
+    <include file="2.3.0.fdr/11_fdr_business_drop_source_codes.xml" relativeToChangelogFile="true"/>
+
+    <!-- Ciclo di vita delle partizioni giornaliere delle due business. Il 12 crea lo storico della
+         manutenzione (due tabelle di audit, NON un registro di stato: l'esistenza fisica la dice il
+         catalogo); il 13 porta lo schema verso la finestra mobile eliminando le sole partizioni
+         future vuote oltre un mese, e scrive la propria traccia nelle tabelle del 12. L'ORDINE E'
+         VINCOLANTE: invertirli farebbe eseguire una DROP senza un posto dove registrarla. -->
+    <include file="2.3.0.fdr/12_fdr_partition_audit.xml" relativeToChangelogFile="true"/>
+    <include file="2.3.0.fdr/13_fdr_initial_future_partition_cleanup.xml" relativeToChangelogFile="true"/>
+
+    <!-- Autorizzazioni delle API FDR: non servono all'Ingestor, che non espone endpoint FDR, ma al
+         backend, che su quelle righe decide chi puo' chiamare cosa.
+
+         PER AMBIENTE, con lo stesso meccanismo di 1.0.0/api-layer e per la stessa ragione: i gruppi
+         AD hanno nomi diversi per ambiente e i loro CO_ID non sono portabili. Il contesto
+         sull'include fa si' che ne venga applicato uno solo, quello dell'ambiente in corso.
+
+         IL CONTESTO SI SOMMA A QUELLO DEL CHANGESET. I changeSet inclusi portano context="dml" e
+         Liquibase mette i due in AND: in databasechangelog le righe dell'api-layer della 1.0.0
+         risultano infatti applicate con "dev AND dml". Chi lancia la catena deve quindi passare
+         ENTRAMBI i contesti - il workflow di migration lo fa gia' - altrimenti questi changeSet
+         non girano e il backend si ritrova senza permessi, senza che nulla fallisca.
+
+         VANNO IN CODA ALLA 2.3.0, NON PRIMA. La linea 1.0.0 contiene una potatura che cancella da
+         AUTH_GROUP_AUTH_FUNC tutto cio' che non e' la funzione 19000 per due gruppi specifici:
+         essendo nel master precedente gira comunque prima di questi include, anche su un database
+         vuoto. Una potatura analoga aggiunta DOPO questo punto cancellerebbe invece le
+         autorizzazioni FDR in silenzio. -->
+    <include file="2.3.0.fdr/api-layer/dev/db.changelog.xml" relativeToChangelogFile="true" context="dev"/>
+    <include file="2.3.0.fdr/api-layer/uat/db.changelog.xml" relativeToChangelogFile="true" context="uat"/>
+    <include file="2.3.0.fdr/api-layer/prod/db.changelog.xml" relativeToChangelogFile="true" context="prod"/>
+
+</databaseChangeLog>

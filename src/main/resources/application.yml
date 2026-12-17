@@ -108,15 +108,36 @@ azure:
 application:
   liquibase:
     async-start: false
-    dbVersion: 2.0.0
+    # Seleziona il master: LiquibaseConfiguration costruisce
+    # db/migration/liquibase/changelog/db.changelog-master-${dbVersion}.xml. I master sono
+    # cumulativi (2.3.0 include 2.0.0, che include 1.0.0), quindi ne vale uno solo per volta e
+    # alzarlo e' il modo in cui una release entra in gioco. Qui passa a 2.3.0 perche' e' la release
+    # che introduce FDR: lasciandolo a 2.0.0 i changeSet FDR non verrebbero mai applicati.
+    # NOTA: il workflow 09_db_migration riceve la versione come input db_version, il cui default e'
+    # fermo a 1.0.0 — va indicata a mano, come gia' avveniva per la 2.0.0.
+    dbVersion: 2.3.0
 
-# ─── Run mode ──────────────────────────────────────────────────────────────────
-# mode: what runs — INGESTOR | MASSIVE_SEARCH | BOTH (launched one mode at a time).
-# scheduler-enabled: master ON/OFF (stop/restart). When false nothing is scheduled.
-#   Reads SCHEDULER_ENABLED, falling back to the legacy INGESTION_QUARTZ_ENABLED.
+# ─── Interruttori di esecuzione ────────────────────────────────────────────────
+# Tre sottosistemi indipendenti, ognuno col proprio interruttore, piu' una pausa generale:
+#
+#   app.scheduler-enabled              pausa generale: a false non gira NIENTE
+#   app.ingestion-enabled              i job che ingeriscono da ADX e scrivono righe business
+#   fdr.enabled                        i tre job FDR (piu' in basso)
+#   massive-search.scheduler.enabled   lo scanner della ricerca massiva (piu' in basso)
+#
+# Manutenzione e anagrafiche NON hanno interruttore e girano sempre: non scrivono dato business e
+# sul database fanno spazio invece di consumarlo. Erano nel gruppo dell'ingestione, ed e' il motivo
+# per cui spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+#
+# app.mode (APP_MODE: INGESTOR | MASSIVE_SEARCH | BOTH) NON ESISTE PIU'. Accoppiava ingestione e
+# ricerca massiva in un valore solo e trascinava FDR con l'ingestione, quindi «FDR acceso,
+# ingestione spenta» era inesprimibile. Una APP_MODE rimasta nell'ambiente viene ignorata senza
+# errore; il comportamento di default e' identico al vecchio BOTH.
+#
+# scheduler-enabled legge SCHEDULER_ENABLED, con ripiego sulla vecchia INGESTION_QUARTZ_ENABLED.
 app:
-  mode: ${APP_MODE:BOTH}
   scheduler-enabled: ${SCHEDULER_ENABLED:${INGESTION_QUARTZ_ENABLED:true}}
+  ingestion-enabled: ${INGESTION_ENABLED:true}
 
 ingestion:
   database:
@@ -501,6 +522,104 @@ massive-search:
     cron: ${MASSIVE_SEARCH_SCHEDULER_CRON:0 */1 * * * ?}
     max-instances-per-run: ${MASSIVE_SEARCH_SCHEDULER_MAX_INSTANCES_PER_RUN:10}
     max-concurrent-executions: ${MASSIVE_SEARCH_SCHEDULER_MAX_CONCURRENT_EXECUTIONS:3}
+
+# ─── FDR (Flussi di Rendicontazione) ──────────────────────────────────────────
+# Bounded context separato: non tocca ne' la pipeline ingestion ADX ne' la ricerca massiva.
+# Spento di default, al contrario di massive-search: un deployment che non conosce fdr.*
+# deve partire e comportarsi esattamente come prima. In questo stadio nulla legge questa
+# sezione — nessun job, nessun accesso al blob, nessuna tabella.
+fdr:
+  enabled: ${FDR_ENABLED:false}
+  # Riusa l'account Azure Blob condiviso (azure.blob.connection-string) con un container
+  # dedicato, cosi' il segreto non viene duplicato: e' lo stesso storage account della ricerca
+  # massiva. Il container ha un default perche' il nome e' ormai un fatto confermato, come per
+  # massive-search.storage.container; resta comunque sovrascrivibile per ambiente.
+  # Nessun base-path: le cartelle giornaliere (yyyyMMdd/) stanno alla radice del container,
+  # quindi non c'e' alcun prefisso statico da configurare.
+  storage:
+    container: ${FDR_BLOB_CONTAINER:fdr}
+  processing:
+    # Righe accumulate prima di scrivere su PostgreSQL: e' cio' che tiene limitata l'impronta
+    # in memoria a prescindere dalla dimensione del file (gli archivi arrivano a ~400 MB).
+    batch-size: ${FDR_BATCH_SIZE:1000}
+  # Retry tecnico della giornata, come confermato dal cliente: 5 tentativi a mezz'ora di distanza.
+  # Lo stato vive su FDR_INGESTION_STATUS (ATTEMPT_COUNT, NEXT_ATTEMPT_AT), quindi sopravvive al
+  # riavvio del pod e alla retention di INGEST_EXECUTION_LOG.
+  retry:
+    max-attempts: ${FDR_RETRY_MAX_ATTEMPTS:5}
+    interval: ${FDR_RETRY_INTERVAL:30m}
+    # Il poller e' un'altra cosa dall'intervallo, e la distinzione va tenuta: NON si ritenta ogni
+    # cinque minuti, si *guarda* ogni cinque minuti se e' arrivato il momento scritto su
+    # NEXT_ATTEMPT_AT. Un poll frequente rende il retry puntuale, non frequente.
+    poll-enabled: ${FDR_RETRY_POLL_ENABLED:false}
+    poll-cron: ${FDR_RETRY_POLL_CRON:0 */5 * * * ?}
+  # Elaborazione giornaliera: l'unica che l'Ingestor avvia da solo. In produzione alle 05:00 sulla
+  # giornata PRECEDENTE, perche' i file di una giornata finiscono di essere pubblicati dopo la
+  # mezzanotte.
+  daily:
+    enabled: ${FDR_DAILY_ENABLED:false}
+    cron: ${FDR_DAILY_CRON:0 0 5 * * ?}
+    # Esplicito di proposito. Senza, Quartz userebbe il fuso della JVM, che dipende dall'immagine
+    # di base del container e puo' cambiare a un aggiornamento senza che nessuno se ne accorga.
+    timezone: ${FDR_DAILY_TIMEZONE:Europe/Rome}
+    # SOLO DEV. Forza la giornata invece di usare ieri, per poter rigirare una giornata storica
+    # senza aspettare le 05:00 e il cambio di data. In produzione deve restare vuoto: un valore
+    # fisso qui significherebbe rielaborare per sempre la stessa cartella e non ingerire mai quelle
+    # correnti.
+    override-business-day: ${FDR_DAILY_OVERRIDE_BUSINESS_DAY:}
+  # Richieste amministrative (BOOTSTRAP, REINGESTION). Il backend scrive una riga in
+  # FDR_INGESTION_BATCH e se ne va; qui la si raccoglie. Nessuna chiamata sincrona fra i due,
+  # quindi nessuno dei due deve essere su perche' l'altro funzioni.
+  command:
+    enabled: ${FDR_COMMAND_ENABLED:false}
+    cron: ${FDR_COMMAND_CRON:0 * * * * ?}
+  # Dopo quanto una giornata ferma in PROCESSING puo' essere considerata abbandonata. Allineato al
+  # reaper di INGEST_EXECUTION_LOG, che chiude a PT15M un'esecuzione senza battito: tenerli diversi
+  # significherebbe dichiarare morta una giornata la cui esecuzione risulta ancora viva, o il
+  # contrario.
+  recovery:
+    stale-after: ${FDR_RECOVERY_STALE_AFTER:15m}
+    # Possesso della giornata. lease-duration e' il ritardo massimo con cui una giornata
+    # abbandonata viene ripresa, ma anche la pazienza verso un worker lento: abbassarlo fa
+    # subentrare un secondo worker su una giornata ancora viva. heartbeat-interval governa solo le
+    # fasi senza transazione (discovery, preflight, passaggio fra due file) — dentro una
+    # transazione di scrittura il rinnovo e' sempre eseguito, perche' li' e' anche la verifica del
+    # diritto di scrivere.
+    # Il vincolo lease >= 2 x heartbeat e' validato all'avvio: con valori vicini un singolo rinnovo
+    # ritardato — una pausa del GC, un secondo di rete — farebbe scadere il possesso mentre il
+    # worker sta lavorando benissimo.
+    lease-duration: ${FDR_RECOVERY_LEASE_DURATION:5m}
+    heartbeat-interval: ${FDR_RECOVERY_HEARTBEAT_INTERVAL:30s}
+  # Manutenzione notturna delle partizioni giornaliere delle due tabelle business: crea in anticipo
+  # quelle della finestra [oggi - retention, oggi + lookahead] e pianifica l'eliminazione di quelle
+  # oltre retention. Il catalogo di PostgreSQL e' l'unica fonte di verita' sull'esistenza delle
+  # partizioni; FDR_PARTITION_OPERATION e FDR_PARTITION_MAINTENANCE_RUN ne registrano solo la
+  # storia, perche' un DROP e' l'unica cosa che il catalogo non ricorda.
+  #
+  # PRIMO AVVIO SICURO. Spento, e anche da acceso i default lo lasciano in dry-run: decide e
+  # registra, non esegue una sola DDL. Si passa in due tempi, deliberatamente separati:
+  #   1. dry-run=false  -> abilita la CREAZIONE (innocua: una partizione in piu' si elimina);
+  #   2. drop-enabled=true -> abilita l'ELIMINAZIONE, che cancella dato business senza annulla.
+  # Il secondo NON va acceso finche' non sono decisi retention, risorse e il comportamento di una
+  # reingestione oltre retention (vedi handover FDR, sezione sul ciclo di vita delle partizioni).
+  #
+  # Retention e lookahead sono in MESI di calendario, non in giorni: sette mesi e' la regola del
+  # requisito, e l'aritmetica di calendario gestisce da sola i mesi di lunghezza diversa.
+  partition:
+    enabled: ${FDR_PARTITION_ENABLED:false}
+    # Prima del DAILY delle 05:00, cosi' la giornata da scrivere trova la partizione pronta.
+    cron: ${FDR_PARTITION_CRON:0 0 3 * * ?}
+    timezone: ${FDR_PARTITION_TIMEZONE:Europe/Rome}
+    retention-months: ${FDR_PARTITION_RETENTION_MONTHS:7}
+    lookahead-months: ${FDR_PARTITION_LOOKAHEAD_MONTHS:1}
+    create-enabled: ${FDR_PARTITION_CREATE_ENABLED:true}
+    drop-enabled: ${FDR_PARTITION_DROP_ENABLED:false}
+    dry-run: ${FDR_PARTITION_DRY_RUN:true}
+    # Tetto di attesa di una DDL su un lock: scaduto, l'operazione fallisce pulita e si riprova
+    # la notte dopo, invece di accodare dietro di se' le scritture FDR.
+    lock-timeout: ${FDR_PARTITION_LOCK_TIMEOUT:10s}
+    # Una esecuzione ferma in RUNNING oltre questa soglia viene chiusa come INTERRUPTED.
+    stale-run-after: ${FDR_PARTITION_STALE_RUN_AFTER:30m}
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging:
