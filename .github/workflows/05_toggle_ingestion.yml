@@ -27,10 +27,18 @@ on:
         options:
           - 'true'
           - 'false'
+      maintenance_enabled:
+        required: true
+        type: choice
+        description: 'Manutenzione (anagrafiche, pulizia staging/log/batch/token, ANALYZE) - accendila con l''ingestione'
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
       fdr_enabled:
         required: true
         type: choice
-        description: 'FDR (daily, poller comandi, poller retry)'
+        description: 'FDR (daily, poller comandi, poller retry, manutenzione partizioni)'
         default: 'true'
         options:
           - 'true'
@@ -49,35 +57,44 @@ jobs:
     name: Set run mode
     environment: ${{ inputs.environment }}
     steps:
-      # Non esiste piu' una combinazione IMPOSSIBILE, ed e' il punto della semplificazione: i tre
-      # sottosistemi sono indipendenti e qualunque incrocio e' legittimo. Restano due situazioni
-      # che vale la pena segnalare senza bloccare - bloccare impedirebbe di mettere in pausa un
-      # ambiente, che e' proprio una delle cose per cui questo workflow esiste.
+      # Nessuna combinazione e' IMPOSSIBILE, ed e' il punto della semplificazione: i gruppi sono
+      # indipendenti e qualunque incrocio e' legittimo. Si segnala senza bloccare, perche'
+      # bloccare impedirebbe di mettere in pausa un ambiente — che e' proprio una delle cose per
+      # cui questo workflow esiste.
       #
-      # Cosa NON si puo' spegnere da qui, e non e' una dimenticanza: manutenzione e anagrafiche.
-      # Non scrivono dato business e sul database fanno spazio invece di consumarlo, quindi non
-      # c'e' motivo di fermarle. Stavano nel gruppo dell'ingestione, ed e' il motivo per cui
-      # spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+      # La ricerca massiva non compare qui: il suo interruttore non passa da helm, e in ogni caso
+      # il suo scanner non fa crescere il database se nessuno chiede un report.
       - name: Check the requested combination
         shell: bash
         env:
           SCHEDULER: ${{ inputs.enabled }}
           INGESTION: ${{ inputs.ingestion_enabled }}
+          MAINTENANCE: ${{ inputs.maintenance_enabled }}
           FDR: ${{ inputs.fdr_enabled }}
         run: |
           set -euo pipefail
 
           if [ "$SCHEDULER" != "true" ]; then
-            if [ "$INGESTION" = "true" ] || [ "$FDR" = "true" ]; then
-              echo "::warning::Scheduler spento: ne' ingestione ne' FDR verranno pianificati,"
-              echo "::warning::qualunque cosa dicano i loro interruttori. E' una pausa generale."
+            if [ "$INGESTION" = "true" ] || [ "$FDR" = "true" ] || [ "$MAINTENANCE" = "true" ]; then
+              echo "::warning::Scheduler spento: non verra' pianificato nulla, qualunque cosa"
+              echo "::warning::dicano gli altri interruttori. E' una pausa generale."
             fi
             echo "::notice::Pausa generale: il job store resta intatto e riaccendendo si ritrova cio' che c'era."
           fi
 
+          # LA SEGNALAZIONE CHE CONTA. L'ingestione scrive in STG_INGEST_ERROR a migliaia di righe
+          # al minuto; senza manutenzione nessuno pota piu' le partizioni scadute e lo spazio sale
+          # finche' il server passa in sola lettura. E' successo due volte su dev. Non si blocca,
+          # perche' per una finestra breve puo' essere voluto, ma non deve passare inosservato.
+          if [ "$SCHEDULER" = "true" ] && [ "$INGESTION" = "true" ] && [ "$MAINTENANCE" != "true" ]; then
+            echo "::warning::Ingestione ACCESA con manutenzione SPENTA: staging, execution log e"
+            echo "::warning::metadati batch cresceranno senza che nulla li poti. Verifica che sia voluto"
+            echo "::warning::e per quanto: e' la combinazione che ha riempito il database di dev."
+          fi
+
           if [ "$SCHEDULER" = "true" ] && [ "$INGESTION" != "true" ] && [ "$FDR" != "true" ]; then
-            echo "::warning::Ingestione ADX e FDR entrambe spente: restano attive solo manutenzione,"
-            echo "::warning::anagrafiche e ricerca massiva. Nessun dato nuovo entrera' in banca dati."
+            echo "::warning::Ingestione ADX e FDR entrambe spente: nessun dato nuovo entrera' in"
+            echo "::warning::banca dati. Resta attiva la sola ricerca massiva."
           fi
 
           echo "Combinazione accettata."
@@ -85,8 +102,9 @@ jobs:
       # SENZA QUESTI DUE PASSI IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambiano
       # gli interruttori, la pipeline passa verde, e l'ingestor continua a girare.
       #
-      # I tre interruttori — SCHEDULER_ENABLED, INGESTION_ENABLED, FDR_ENABLED — vivono in
-      # envConfig, cioe' in una ConfigMap che il Deployment consuma via envFrom. Cambiare una
+      # I quattro interruttori — SCHEDULER_ENABLED, INGESTION_ENABLED, MAINTENANCE_ENABLED,
+      # FDR_ENABLED — vivono in envConfig, cioe' in una ConfigMap che il Deployment consuma via
+      # envFrom. Cambiare una
       # ConfigMap NON riavvia i pod: il pod template resta identico, helm non ha niente da
       # aggiornare e il container prosegue con le variabili con cui e' partito. Kubernetes non
       # propaga envFrom a caldo.
@@ -120,6 +138,7 @@ jobs:
             --set microservice-chart.azure.workloadIdentityClientId=${{ vars.WORKLOAD_IDENTITY_ID }}
             --set-string microservice-chart.envConfig.SCHEDULER_ENABLED=${{ inputs.enabled }}
             --set-string microservice-chart.envConfig.INGESTION_ENABLED=${{ inputs.ingestion_enabled }}
+            --set-string microservice-chart.envConfig.MAINTENANCE_ENABLED=${{ inputs.maintenance_enabled }}
             --set-string microservice-chart.envConfig.FDR_ENABLED=${{ inputs.fdr_enabled }}
             --set-string microservice-chart.podAnnotations.rolloutTrigger=${{ steps.rollout.outputs.timestamp }}
           timeout: '10m0s'
@@ -173,11 +192,11 @@ jobs:
           echo "Environment:             ${{ inputs.environment }}"
           echo "SCHEDULER_ENABLED:       ${{ inputs.enabled }}            (pausa generale)"
           echo "INGESTION_ENABLED:       ${{ inputs.ingestion_enabled }}            (6 job ADX)"
-          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}            (3 job FDR)"
+          echo "MAINTENANCE_ENABLED:     ${{ inputs.maintenance_enabled }}            (6 job: anagrafiche, pulizie, ANALYZE)"
+          echo "FDR_ENABLED:             ${{ inputs.fdr_enabled }}            (4 job FDR)"
           echo "Rollout trigger:         ${{ steps.rollout.outputs.timestamp }}"
           echo ""
-          echo "Sempre attivi a scheduler acceso, senza interruttore: anagrafiche, pulizia staging,"
-          echo "pulizia execution log, pulizia metadata batch, pulizia token registry, ANALYZE.""
+          echo "Non governata da qui: la ricerca massiva, il cui scanner resta acceso."
           echo ""
           echo "I pod sono stati sostituiti e sono pronti: modalita' e interruttori si applicano"
           echo "all'avvio, quindi un toggle senza rollout non avrebbe alcun effetto sul processo"
