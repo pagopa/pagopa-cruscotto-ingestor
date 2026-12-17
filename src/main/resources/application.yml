@@ -118,16 +118,21 @@ application:
     dbVersion: 2.3.0
 
 # ─── Interruttori di esecuzione ────────────────────────────────────────────────
-# Tre sottosistemi indipendenti, ognuno col proprio interruttore, piu' una pausa generale:
+# Quattro gruppi indipendenti, ognuno col proprio interruttore, piu' una pausa generale:
 #
 #   app.scheduler-enabled              pausa generale: a false non gira NIENTE
 #   app.ingestion-enabled              i job che ingeriscono da ADX e scrivono righe business
-#   fdr.enabled                        i tre job FDR (piu' in basso)
+#   app.maintenance-enabled            manutenzione e arricchimento delle anagrafiche
+#   fdr.enabled                        i quattro job FDR (piu' in basso)
 #   massive-search.scheduler.enabled   lo scanner della ricerca massiva (piu' in basso)
 #
-# Manutenzione e anagrafiche NON hanno interruttore e girano sempre: non scrivono dato business e
-# sul database fanno spazio invece di consumarlo. Erano nel gruppo dell'ingestione, ed e' il motivo
-# per cui spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+# La manutenzione ha un interruttore PROPRIO e non segue l'ingestione: era nel suo gruppo, ed e' il
+# motivo per cui spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging.
+#
+# ATTENZIONE alla combinazione ingestione ACCESA + manutenzione SPENTA: lo staging cresce di
+# migliaia di righe al minuto e nessuno lo pota piu'. Non e' vietata — per una finestra breve puo'
+# servire — ma il reconciler la segnala a WARN all'avvio, perche' ci si arriva per dimenticanza
+# riaccendendo la sola ingestione dal toggle.
 #
 # app.mode (APP_MODE: INGESTOR | MASSIVE_SEARCH | BOTH) NON ESISTE PIU'. Accoppiava ingestione e
 # ricerca massiva in un valore solo e trascinava FDR con l'ingestione, quindi «FDR acceso,
@@ -138,6 +143,7 @@ application:
 app:
   scheduler-enabled: ${SCHEDULER_ENABLED:${INGESTION_QUARTZ_ENABLED:true}}
   ingestion-enabled: ${INGESTION_ENABLED:true}
+  maintenance-enabled: ${MAINTENANCE_ENABLED:true}
 
 ingestion:
   database:

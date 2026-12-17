@@ -38,6 +38,7 @@ public class RunModeInfoContributor implements InfoContributor {
         boolean schedulerEnabled = appModeProperties.isSchedulerEnabled();
         runMode.put("schedulerEnabled", schedulerEnabled);
         runMode.put("ingestionActive", appModeProperties.ingestionActive());
+        runMode.put("maintenanceActive", appModeProperties.maintenanceActive());
         runMode.put("fdrActive", schedulerEnabled && fdrProperties.isEnabled());
         runMode.put("massiveSearchActive", schedulerEnabled && massiveSearchProperties.getScheduler().isEnabled());
         runMode.put("schedulerRunning", schedulerRunning());
