@@ -103,11 +103,13 @@ spring:
     enabled: false
 
 app:
-  # BOTH e non INGESTOR: e' l'unica modalita' per cui SchedulerModeReconciler non pota nulla. Con
-  # lo scheduler spento il reconciler esce subito comunque, ma se qualcuno riaccendesse lo
-  # scheduler per provare, BOTH e' il valore che non fa danni al job store di dev.
-  mode: BOTH
+  # Pausa generale: a scheduler spento il reconciler esce subito e nessun trigger viene creato,
+  # quindi la macchina di sviluppo non entra nel cluster Quartz di dev. E' la prima rete; la
+  # seconda sono gli interruttori per sottosistema qui sotto.
   scheduler-enabled: false
+  # Esplicito anche se ridondante: se qualcuno riaccendesse lo scheduler per provare qualcosa,
+  # l'ingestione ADX resta ferma e non si mette a scrivere su dev dalla propria postazione.
+  ingestion-enabled: false
 
 # ─── Ricerca massiva: spenta ─────────────────────────────────────────────────
 # A feature spenta la sua configurazione dello scheduler non viene nemmeno creata, quindi non

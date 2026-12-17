@@ -82,17 +82,18 @@ jobs:
 
           echo "Combinazione accettata."
 
-      # SENZA QUESTI DUE PASSI IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambia
-      # modalita', la pipeline passa verde, e l'ingestor continua a girare.
+      # SENZA QUESTI DUE PASSI IL TOGGLE NON HA EFFETTO, ed e' stato osservato su dev: si cambiano
+      # gli interruttori, la pipeline passa verde, e l'ingestor continua a girare.
       #
-      # APP_MODE e SCHEDULER_ENABLED vivono in envConfig, cioe' in una ConfigMap che il Deployment
-      # consuma via envFrom. Cambiare una ConfigMap NON riavvia i pod: il pod template resta
-      # identico, helm non ha niente da aggiornare e il container prosegue con le variabili con cui
-      # e' partito. Kubernetes non propaga envFrom a caldo.
+      # I tre interruttori — SCHEDULER_ENABLED, INGESTION_ENABLED, FDR_ENABLED — vivono in
+      # envConfig, cioe' in una ConfigMap che il Deployment consuma via envFrom. Cambiare una
+      # ConfigMap NON riavvia i pod: il pod template resta identico, helm non ha niente da
+      # aggiornare e il container prosegue con le variabili con cui e' partito. Kubernetes non
+      # propaga envFrom a caldo.
       #
-      # Non basterebbe nemmeno se lo facesse: APP_MODE viene letto all'avvio e applicato da
-      # SchedulerModeReconciler, che e' un SmartInitializingSingleton — gira una volta sola, a
-      # contesto Spring costruito. Non esiste un percorso che rilegga la modalita' a caldo.
+      # Non basterebbe nemmeno se lo facesse: quegli interruttori vengono letti all'avvio e
+      # applicati da SchedulerModeReconciler, che e' un SmartInitializingSingleton — gira una
+      # volta sola, a contesto Spring costruito. Non esiste un percorso che li rilegga a caldo.
       #
       # Si forza quindi il rollout cambiando il POD TEMPLATE, che e' l'unica cosa che Kubernetes
       # guarda per decidere se sostituire i pod. L'annotazione e' inerte: non configura niente,
