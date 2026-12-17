@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="utf-8"?>
+<databaseChangeLog
+    xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="
+      http://www.liquibase.org/xml/ns/dbchangelog
+      http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-latest.xsd">
+
+    <property name="schema_name" value="sert_ingestor"/>
+
+    <!--
+      Modello finale: le due business tengono SOLO gli identificativi tecnici delle anagrafiche.
+      Questo changeSet toglie ID_DOMINIO, PSP e INT_PSP da entrambe.
+
+      ===========================================================================================
+      E' L'UNICO CHANGESET DISTRUTTIVO DEL MODULO, E IL SUO ROLLBACK NON RIPRISTINA I DATI.
+
+      Un DROP COLUMN cancella i valori. Il rollback qui sotto ricrea le tre colonne su entrambe le
+      tabelle, ma le ricrea VUOTE: dopo l'applicazione, il codice sorgente di una riga non esiste
+      piu' in banca dati e non e' ricavabile dall'id - per la PA, in particolare, l'id puo' essere
+      orfano perche' il job anagrafico cancella fisicamente i codici assenti dalla master ADX.
+
+      L'unica via di recupero e' una REINGESTION dal blob. Al 2026-12-10 i 14 blob delle due
+      giornate presenti su dev sono stati verificati leggibili uno per uno - ETag, dimensioni,
+      header e conteggi righe identici all'audit - quindi quella via oggi esiste. Ma la retention
+      dei blob non e' dichiarata da nessuna parte: e' una possibilita' misurata oggi, non una
+      garanzia.
+      ===========================================================================================
+
+      PERCHE' LE PRECONDIZIONI, E PERCHE' COSI' SEVERE. Applicare questo changeSet su una tabella
+      popolata significa perdere i codici di quelle righe senza che nulla lo segnali: le righe
+      restano, i conteggi tornano, e solo mesi dopo qualcuno scopre che un ID_DOMINIO non e' piu'
+      ricostruibile. Le due precondizioni sono quindi:
+
+        1. le tre colonne ID devono esistere - cioe' il changeSet 10 deve essere gia' applicato,
+           altrimenti il modello resterebbe senza alcun riferimento anagrafico;
+        2. le due business devono essere VUOTE - cioe' la procedura di cleanup autorizzata deve
+           essere stata eseguita.
+
+      onFail="HALT" e non "MARK_RAN": una migration che si ferma si vede e si corregge, un
+      changeSet marcato come applicato senza aver fatto nulla lascia lo schema a meta' e nessuno
+      se ne accorge finche' il backend non legge una colonna che non c'e'.
+
+      L'INDICE SU (IUV, ID_DOMINIO) VA RICREATO, NON SOLO PERSO. PostgreSQL cancella da se' gli
+      indici che referenziano una colonna eliminata, quindi senza un intervento esplicito la
+      ricerca "IUV + ID_DOMINIO" del requisito perderebbe il suo indice in silenzio. Qui viene
+      creato prima il sostituto su (IUV, PA_EMITTENTE_ID) e poi tolte le colonne: non e' un indice
+      speculativo, e' lo stesso accesso espresso sulla colonna nuova.
+
+      NOTA PER IL BACKEND: la ricerca per codice diventa una ricerca per id. Chi digita
+      00242200517 deve essere tradotto passando da ANAG_PA_EMITTENTE prima di interrogare le
+      business, e se quel codice e' stato cancellato dal registro la ricerca non trova nulla pur
+      essendoci le righe. E' una conseguenza del modello, non un difetto di questo changeSet.
+    -->
+    <changeSet id="2.3.0-fdr-11-business-drop-source-codes" author="system" context="ddl">
+
+        <preConditions onFail="HALT"
+                       onFailMessage="Il modello finale a soli id richiede il changeSet 10 applicato e le due business VUOTE. Eseguire prima la procedura di cleanup autorizzata: un DROP su righe esistenti perde i codici sorgente senza possibilita' di ricostruirli dal database.">
+            <and>
+                <columnExists schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                              columnName="PA_EMITTENTE_ID"/>
+                <columnExists schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                              columnName="PA_EMITTENTE_ID"/>
+                <sqlCheck expectedResult="0">
+                    SELECT count(*) FROM ${schema_name}.FDR_FLUSSI_RENDICONTAZIONE
+                </sqlCheck>
+                <sqlCheck expectedResult="0">
+                    SELECT count(*) FROM ${schema_name}.FDR_IUV_RENDICONTATI
+                </sqlCheck>
+            </and>
+        </preConditions>
+
+        <!-- Prima il sostituto, poi la rimozione: fra i due passi la ricerca resta servita. -->
+        <createIndex schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                     indexName="IDX_FDR_IUV_IUV_PA_EMITTENTE">
+            <column name="IUV"/>
+            <column name="PA_EMITTENTE_ID"/>
+        </createIndex>
+
+        <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                    columnName="ID_DOMINIO"/>
+        <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                    columnName="PSP"/>
+        <dropColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE"
+                    columnName="INT_PSP"/>
+
+        <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                    columnName="ID_DOMINIO"/>
+        <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                    columnName="PSP"/>
+        <dropColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                    columnName="INT_PSP"/>
+
+        <!-- ROLLBACK STRUTTURALE != RIPRISTINO SEMANTICO.
+             Ricrea le colonne con i tipi originali e toglie l'indice nuovo, cosi' lo schema torna
+             a com'era. I VALORI non tornano: dopo un DROP COLUMN non esistono piu' da nessuna
+             parte, e nessuna lettura puo' ricavarli dall'id. Per riaverli serve una REINGESTION
+             dal blob. Lo stesso avvertimento e' nel changeSet 08, ed e' qui per la stessa ragione:
+             chi legge un rollback dichiarato tende a fidarsi che sia completo. -->
+        <rollback>
+            <addColumn schemaName="${schema_name}" tableName="FDR_FLUSSI_RENDICONTAZIONE">
+                <column name="ID_DOMINIO" type="VARCHAR(11)"/>
+                <column name="PSP" type="VARCHAR(15)"/>
+                <column name="INT_PSP" type="VARCHAR(35)"/>
+            </addColumn>
+            <addColumn schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI">
+                <column name="ID_DOMINIO" type="VARCHAR(11)"/>
+                <column name="PSP" type="VARCHAR(15)"/>
+                <column name="INT_PSP" type="VARCHAR(35)"/>
+            </addColumn>
+            <createIndex schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                         indexName="IDX_FDR_IUV_IUV_DOMINIO">
+                <column name="IUV"/>
+                <column name="ID_DOMINIO"/>
+            </createIndex>
+            <dropIndex schemaName="${schema_name}" tableName="FDR_IUV_RENDICONTATI"
+                       indexName="IDX_FDR_IUV_IUV_PA_EMITTENTE"/>
+        </rollback>
+    </changeSet>
+
+</databaseChangeLog>

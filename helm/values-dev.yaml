@@ -4,7 +4,7 @@ microservice-chart:
   fullnameOverride: ""
   image:
     repository: ghcr.io/pagopa/pagopa-cruscotto-ingestor
-    tag: "2.0.18"
+    tag: "2.2.0"
     pullPolicy: Always
   livenessProbe:
     httpGet:
@@ -67,13 +67,54 @@ microservice-chart:
     JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75.0"
     # Strict mapping: only properties read by Spring/ingestion config
     INGESTION_DATABASE_SCHEMA: "sert_ingestor"
-    # Run mode + master scheduler switch. Kept always present so the ConfigMap keys exist on every
-    # deploy; the Toggle / Set Run Mode workflow (05_toggle_ingestion) flips APP_MODE + SCHEDULER_ENABLED.
-    # APP_MODE: INGESTOR | MASSIVE_SEARCH | BOTH. SCHEDULER_ENABLED=false pauses everything.
-    # SCHEDULER_ENABLED falls back to INGESTION_QUARTZ_ENABLED (legacy) when unset.
-    APP_MODE: "BOTH"
+    # Interruttori di esecuzione. Sempre presenti perche' le chiavi esistano nella ConfigMap a ogni
+    # deploy; il workflow Toggle / Set Run Mode (05_toggle_ingestion) li sovrascrive con --set.
+    #
+    #   SCHEDULER_ENABLED   pausa generale: a false non gira NIENTE. Ripiega sulla vecchia
+    #                       INGESTION_QUARTZ_ENABLED quando non e' valorizzata.
+    #   INGESTION_ENABLED   i soli job che ingeriscono da ADX e scrivono righe business.
+    #
+    # Manutenzione e anagrafiche NON hanno interruttore e girano sempre a scheduler acceso: non
+    # scrivono dato business e sul database fanno spazio invece di consumarlo.
+    #
+    # APP_MODE NON ESISTE PIU'. Accoppiava ingestione e ricerca massiva in un valore unico e
+    # trascinava FDR con l'ingestione, quindi "FDR acceso, ingestione spenta" era inesprimibile e
+    # spegnere l'ingestione per fare spazio spegneva anche il job che pota lo staging. Una APP_MODE
+    # rimasta in un ambiente viene ignorata senza errore.
     SCHEDULER_ENABLED: "true"
     INGESTION_QUARTZ_ENABLED: "true"
+    INGESTION_ENABLED: "true"
+    # FDR. Presenti in modo che le chiavi esistano nella ConfigMap a ogni deploy: il toggle
+    # (05_toggle_ingestion) sovrascrive FDR_ENABLED con --set, ma cio' che il toggle non passa
+    # torna A QUESTI VALORI. Senza dichiararle qui, un toggle che accende FDR verrebbe annullato
+    # in silenzio dal primo deploy successivo.
+    #
+    # FDR_ENABLED e' l'interruttore di gruppo ed e' l'unico esposto dal toggle: accende o spegne i
+    # tre job, ed e' INDIPENDENTE da INGESTION_ENABLED - si puo' lavorare su FDR senza far crescere
+    # le tabelle dell'ingestione ADX.
+    #
+    # Gli altri tre restano una taratura fine, da cambiare qui e non dal toggle: accendere il
+    # master senza i job e' la condizione voluta per verificare configurazione e discovery senza
+    # che un DAILY scriva in banca dati. ATTENZIONE: portarne uno da true a false NON ferma un job
+    # gia' pianificato - il trigger sopravvive nel job store persistente, perche' a cancellare e'
+    # solo la potatura di gruppo. Per fermarli davvero si usa FDR_ENABLED.
+    #
+    # ACCESI: la baseline voluta e' che un deploy riporti il componente completo in esercizio -
+    # ingestione ADX, ricerca massiva e FDR - senza passare dal toggle. Il toggle resta la leva per
+    # spegnere in fretta, non il modo normale per accendere.
+    #
+    # DIPENDENZA DA RISPETTARE: con questi a true la regola "migration PRIMA del deploy" smette di
+    # essere una raccomandazione e diventa portante. Su un ambiente che non ha la catena 2.3.0
+    # applicata, il poller dei comandi interroga FDR_INGESTION_BATCH ogni minuto e fallisce ogni
+    # minuto, perche' la tabella non esiste. Non e' un guasto di FDR: e' un ordine di rilascio
+    # invertito, e si vede come rumore continuo invece che come errore unico.
+    FDR_ENABLED: "true"
+    FDR_DAILY_ENABLED: "true"
+    FDR_COMMAND_ENABLED: "true"
+    FDR_RETRY_POLL_ENABLED: "true"
+    FDR_PARTITION_ENABLED: "true"
+    FDR_PARTITION_DRY_RUN: "true"
+    FDR_PARTITION_DROP_ENABLED: "false"
     SPRING_DATASOURCE_URL: "jdbc:postgresql://pagopa-d-itn-crusc8-flexible-postgresql.postgres.database.azure.com:5432/cruscotto?sslmode=require&prepareThreshold=0&reWriteBatchedInserts=true"
     SPRING_DATASOURCE_USERNAME: "cruscotto"
     SPRING_LIQUIBASE_ENABLED: "false"
