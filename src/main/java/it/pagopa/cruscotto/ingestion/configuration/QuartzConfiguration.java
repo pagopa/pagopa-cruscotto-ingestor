@@ -82,11 +82,17 @@ public class QuartzConfiguration {
 
         // NESSUNA USCITA ANTICIPATA quando l'ingestione e' spenta, ed e' la correzione che conta.
         // Prima si tornava qui senza registrare nulla, quindi spegnere l'ingestione portava via
-        // anche i cinque job di manutenzione e l'arricchimento delle anagrafiche — compreso il job
-        // che pota STG_INGEST_ERROR, cioe' esattamente cio' che serve quando si spegne l'ingestione
-        // per fare spazio. I tre gruppi sono ora indipendenti e ciascuno si registra per conto suo.
+        // anche i job di manutenzione e l'arricchimento delle anagrafiche — compreso il job che
+        // pota STG_INGEST_ERROR, cioe' esattamente cio' che serve quando si spegne l'ingestione
+        // per fare spazio. I quattro gruppi sono ora indipendenti e ciascuno si registra per conto
+        // suo: la manutenzione resta spegnibile, ma solo dal PROPRIO interruttore.
+        //
+        // Gli attributi sono tutti e quattro di proposito: e' l'unica riga che dice, a posteriori,
+        // con quale configurazione un pod e' partito. Gli interruttori si leggono solo all'avvio,
+        // quindi non esiste un altro momento in cui osservarli.
         try (LogDetails ignored = LogDetails.open()
                 .with("ingestion_jobs", appModeProperties.ingestionActive())
+                .with("maintenance_jobs", appModeProperties.maintenanceActive())
                 .with("fdr_jobs", fdrProperties.isEnabled())) {
             log.info("Quartz scheduler starting");
         }
@@ -112,19 +118,20 @@ public class QuartzConfiguration {
      * configurazione si rompono in silenzio.
      */
     List<JobDetail> buildJobDetails() {
-        // Manutenzione e anagrafiche: registrate SEMPRE, senza alcun interruttore. Nessuna di
-        // queste scrive dato business — quattro cancellano e una esegue ANALYZE — quindi non c'e'
-        // ragione di spegnerle, e spegnerle e' anzi il contrario di cio' che serve quando si ferma
-        // l'ingestione per fare spazio. L'arricchimento delle anagrafiche serve anche a FDR e alla
-        // ricerca massiva, non alla sola ingestione ADX.
-        List<JobDetail> jobDetails = new ArrayList<>(List.of(
-                anagDescriptionImportJobDetail(),
-                tokenRegistryCleanupJobDetail(),
-                stagingErrorCleanupJobDetail(),
-                batchMetadataCleanupJobDetail(),
-                statisticsRefreshJobDetail(),
-                executionLogCleanupJobDetail()
-        ));
+        List<JobDetail> jobDetails = new ArrayList<>();
+
+        // Manutenzione e anagrafiche, sotto il proprio interruttore. Nessuna di queste scrive dato
+        // business — quattro cancellano e una esegue ANALYZE — e servono a tutti i sottosistemi,
+        // non alla sola ingestione ADX: per questo hanno un interruttore proprio invece di seguire
+        // quello dell'ingestione, che e' come stavano prima.
+        if (appModeProperties.maintenanceActive()) {
+            jobDetails.add(anagDescriptionImportJobDetail());
+            jobDetails.add(tokenRegistryCleanupJobDetail());
+            jobDetails.add(stagingErrorCleanupJobDetail());
+            jobDetails.add(batchMetadataCleanupJobDetail());
+            jobDetails.add(statisticsRefreshJobDetail());
+            jobDetails.add(executionLogCleanupJobDetail());
+        }
 
         // Ingestione ADX: i soli job che fanno crescere il database.
         if (appModeProperties.ingestionActive()) {
@@ -164,36 +171,39 @@ public class QuartzConfiguration {
             addTriggerIfEnabled(triggers, EntityName.RECONCILIATION, reconciliationJobDetail(), "reconciliationTrigger");
         }
 
-        // Da qui in giu' tutto gira sempre: anagrafiche e manutenzione non hanno interruttore di
-        // gruppo. ANAG_DESCRIPTION_REFRESH e' l'unico che resta fra le EntityName pur non essendo
+        // Manutenzione e anagrafiche, sotto il proprio interruttore di gruppo. I singoli
+        // `enabled` qui sotto restano una taratura fine, come per l'ingestione.
+        // ANAG_DESCRIPTION_REFRESH e' l'unico che resta fra le EntityName pur non essendo
         // ingestione — riempie le descrizioni dei registri, che servono a FDR e alla ricerca
         // massiva quanto all'ingestione.
-        addTriggerIfEnabled(triggers, EntityName.ANAG_DESCRIPTION_REFRESH, anagDescriptionImportJobDetail(), "anagDescriptionImportTrigger");
-        addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getTokenRegistryCleanup().isEnabled(),
-                ingestionConfig.getTokenRegistryCleanup().getCron(),
-                tokenRegistryCleanupJobDetail(),
-                "tokenRegistryCleanupTrigger",
-                "ingestion.token-registry-cleanup.cron");
-        addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getStagingErrorCleanup().isEnabled(),
-                ingestionConfig.getStagingErrorCleanup().getCron(),
-                stagingErrorCleanupJobDetail(),
-                "stagingErrorCleanupTrigger",
-                "ingestion.staging-error-cleanup.cron");
-        addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getBatchMetadataCleanup().isEnabled(),
-                ingestionConfig.getBatchMetadataCleanup().getCron(),
-                batchMetadataCleanupJobDetail(),
-                "batchMetadataCleanupTrigger",
-                "ingestion.batch-metadata-cleanup.cron");
-        addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getStatisticsRefresh().isEnabled(),
-                ingestionConfig.getStatisticsRefresh().getCron(),
-                statisticsRefreshJobDetail(),
-                "statisticsRefreshTrigger",
-                "ingestion.statistics-refresh.cron");
-        addStandaloneTriggerIfEnabled(triggers, executionLogCleanupEnabled,
-                executionLogCleanupCron,
-                executionLogCleanupJobDetail(),
-                "executionLogCleanupTrigger",
-                "ingestion.executionLog.cleanupCron");
+        if (appModeProperties.maintenanceActive()) {
+            addTriggerIfEnabled(triggers, EntityName.ANAG_DESCRIPTION_REFRESH, anagDescriptionImportJobDetail(), "anagDescriptionImportTrigger");
+            addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getTokenRegistryCleanup().isEnabled(),
+                    ingestionConfig.getTokenRegistryCleanup().getCron(),
+                    tokenRegistryCleanupJobDetail(),
+                    "tokenRegistryCleanupTrigger",
+                    "ingestion.token-registry-cleanup.cron");
+            addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getStagingErrorCleanup().isEnabled(),
+                    ingestionConfig.getStagingErrorCleanup().getCron(),
+                    stagingErrorCleanupJobDetail(),
+                    "stagingErrorCleanupTrigger",
+                    "ingestion.staging-error-cleanup.cron");
+            addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getBatchMetadataCleanup().isEnabled(),
+                    ingestionConfig.getBatchMetadataCleanup().getCron(),
+                    batchMetadataCleanupJobDetail(),
+                    "batchMetadataCleanupTrigger",
+                    "ingestion.batch-metadata-cleanup.cron");
+            addStandaloneTriggerIfEnabled(triggers, ingestionConfig.getStatisticsRefresh().isEnabled(),
+                    ingestionConfig.getStatisticsRefresh().getCron(),
+                    statisticsRefreshJobDetail(),
+                    "statisticsRefreshTrigger",
+                    "ingestion.statistics-refresh.cron");
+            addStandaloneTriggerIfEnabled(triggers, executionLogCleanupEnabled,
+                    executionLogCleanupCron,
+                    executionLogCleanupJobDetail(),
+                    "executionLogCleanupTrigger",
+                    "ingestion.executionLog.cleanupCron");
+        }
 
         // FDR. Ogni trigger e' condizionato DUE volte: al master switch della feature e al proprio
         // interruttore. Senza il primo, un ambiente che non ha mai sentito parlare di FDR si

@@ -110,6 +110,10 @@ app:
   # Esplicito anche se ridondante: se qualcuno riaccendesse lo scheduler per provare qualcosa,
   # l'ingestione ADX resta ferma e non si mette a scrivere su dev dalla propria postazione.
   ingestion-enabled: false
+  # Stessa ragione, e una in piu': la riconciliazione delle anagrafiche CANCELLA i codici PA
+  # assenti dalla master ADX, e dalla postazione di sviluppo quella cancellazione colpirebbe il
+  # registro condiviso di dev.
+  maintenance-enabled: false
 
 # ─── Ricerca massiva: spenta ─────────────────────────────────────────────────
 # A feature spenta la sua configurazione dello scheduler non viene nemmeno creata, quindi non

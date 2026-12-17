@@ -21,11 +21,16 @@ public class RunModeMetrics {
                           it.pagopa.cruscotto.ingestion.fdr.config.FdrProperties fdrProperties,
                           Scheduler scheduler) {
         this.scheduler = scheduler;
-        // Due etichette al posto della vecchia "mode", che descriveva un unico interruttore a tre
+        // Tre etichette al posto della vecchia "mode", che descriveva un unico interruttore a tre
         // valori e non esiste piu'. La cardinalita' resta 1 per pod: sono fissate alla costruzione
         // e non cambiano a caldo, perche' gli interruttori si leggono solo all'avvio.
+        //
+        // "maintenance" merita di stare qui quanto le altre due: e' l'unica etichetta che permette
+        // di accorgersi da fuori che un ambiente sta ingerendo senza potare, cioe' la combinazione
+        // che riempie il database.
         Tags tags = Tags.of(
                 "ingestion", Boolean.toString(appModeProperties.isIngestionEnabled()),
+                "maintenance", Boolean.toString(appModeProperties.isMaintenanceEnabled()),
                 "fdr", Boolean.toString(fdrProperties.isEnabled()));
         registry.gauge("ingestor.scheduler.up", tags, this, RunModeMetrics::schedulerUp);
         registry.gauge("ingestor.scheduler.executing.jobs", tags, this, RunModeMetrics::executingJobs);

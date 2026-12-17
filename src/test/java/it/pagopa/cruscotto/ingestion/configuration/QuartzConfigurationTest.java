@@ -394,6 +394,10 @@ class QuartzConfigurationTest {
      * gruppo.</p>
      */
     private static QuartzConfiguration configurationConManutenzioneAttiva(boolean ingestionEnabled) {
+        return configurazione(ingestionEnabled, true);
+    }
+
+    private static QuartzConfiguration configurazione(boolean ingestionEnabled, boolean maintenanceEnabled) {
         IngestionConfig ingestionConfig = new IngestionConfig();
         for (EntityName entity : EntityName.values()) {
             IngestionConfig.JobCronConfig job = new IngestionConfig.JobCronConfig();
@@ -407,6 +411,7 @@ class QuartzConfigurationTest {
 
         AppModeProperties appMode = new AppModeProperties();
         appMode.setIngestionEnabled(ingestionEnabled);
+        appMode.setMaintenanceEnabled(maintenanceEnabled);
 
         return new QuartzConfiguration(ingestionConfig, dbSchemaConfig, appMode, new FdrProperties());
     }
@@ -415,9 +420,13 @@ class QuartzConfigurationTest {
      * <strong>Il test che ancora la ragione della modifica, dal lato della registrazione.</strong>
      *
      * <p>Con l'ingestione spenta i suoi job e i suoi trigger non nascono, ma manutenzione e
-     * anagrafiche restano pianificate. Prima il metodo di factory usciva in anticipo e non
-     * registrava <em>nulla</em>: spegnere l'ingestione per fare spazio sul database portava via
-     * anche il job che pota {@code STG_INGEST_ERROR}, cioe' precisamente quello che serviva.</p>
+     * anagrafiche restano pianificate perche' hanno un interruttore proprio. Prima stavano nello
+     * stesso gruppo: spegnere l'ingestione per fare spazio sul database portava via anche il job
+     * che pota {@code STG_INGEST_ERROR}, cioe' precisamente quello che serviva.</p>
+     *
+     * <p>Che la manutenzione sia <em>spegnibile</em> non rimette in discussione questo: va spenta
+     * per una decisione esplicita, mai come effetto collaterale di un altro interruttore. Il
+     * test gemello e' {@link #laManutenzioneSiSpegneSoloConIlProprioInterruttore()}.</p>
      *
      * <p>{@code executionLogCleanupJob} compare fra i JobDetail ma non fra i trigger: il suo
      * interruttore e' un campo {@code @Value} che qui non viene iniettato. E' la fixture, non il
@@ -437,6 +446,28 @@ class QuartzConfigurationTest {
                 .doesNotContain("positionImportTrigger", "positionTokensImportTrigger",
                         "positionTransfersImportTrigger", "extraInfoImportTrigger",
                         "eventsWfImportTrigger", "reconciliationTrigger");
+    }
+
+    /**
+     * Il verso opposto: la manutenzione si spegne, l'ingestione resta.
+     *
+     * <p>Non e' la simmetria a interessare, ma che i due interruttori siano <strong>davvero</strong>
+     * scollegati: questa e' la combinazione che riempie il database — si ingerisce e non si pota —
+     * ed e' permessa di proposito, perche' per una finestra breve puo' servire. A renderla visibile
+     * e' il {@code WARN} del reconciler, non un divieto qui.</p>
+     */
+    @Test
+    void laManutenzioneSiSpegneSoloConIlProprioInterruttore() {
+        QuartzConfiguration configuration = configurazione(true, false);
+
+        assertThat(namesOf(configuration.buildJobDetails()))
+                .containsAll(SchedulerModeReconciler.INGESTION_JOB_NAMES)
+                .doesNotContainAnyElementsOf(SchedulerModeReconciler.HOUSEKEEPING_JOB_NAMES);
+        assertThat(triggerNamesOf(configuration))
+                .contains("positionImportTrigger", "eventsWfImportTrigger")
+                .doesNotContain("stagingErrorCleanupTrigger", "tokenRegistryCleanupTrigger",
+                        "batchMetadataCleanupTrigger", "statisticsRefreshTrigger",
+                        "anagDescriptionImportTrigger");
     }
 
     /** Riaccendendo l'interruttore di gruppo i job dell'ingestione tornano, senza toccare il resto. */

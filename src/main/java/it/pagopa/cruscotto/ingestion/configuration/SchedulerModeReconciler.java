@@ -22,22 +22,26 @@ import org.springframework.stereotype.Component;
  * e' il difetto che il toggle ha gia' avuto: si cambiava configurazione, la pipeline passava
  * verde, e i job continuavano a girare.</p>
  *
- * <h2>Un gruppo per interruttore, e uno che non si pota mai</h2>
+ * <h2>Un gruppo per interruttore</h2>
  *
- * <p>Ogni sottosistema ha il proprio interruttore e viene potato quando quello e' spento, senza
- * che gli altri due ne risentano:</p>
+ * <p>Ogni gruppo ha il proprio interruttore e viene potato quando quello e' spento, senza che gli
+ * altri ne risentano:</p>
  * <ul>
  *   <li>{@link #INGESTION_JOB_NAMES} &rarr; {@code app.ingestion-enabled};</li>
+ *   <li>{@link #HOUSEKEEPING_JOB_NAMES} &rarr; {@code app.maintenance-enabled};</li>
  *   <li>{@link #FDR_JOB_NAMES} &rarr; {@code fdr.enabled};</li>
  *   <li>{@link #MASSIVE_SEARCH_SCANNER_JOB} &rarr; {@code massive-search.scheduler.enabled}.</li>
  * </ul>
  *
- * <p>{@link #HOUSEKEEPING_JOB_NAMES} non compare: <strong>non viene potato da niente</strong> e
- * gira sempre, con lo scheduler acceso. La ragione e' il difetto che questa simmetria corregge —
- * quei job stavano nel gruppo dell'ingestione, quindi spegnere l'ingestione per fare spazio sul
- * database spegneva anche {@code stagingErrorCleanupJob}, cioe' il job che lo spazio lo libera.
- * Sono housekeeping e servono a tutti e tre i sottosistemi: non hanno ragione di seguire la sorte
- * di uno solo.</p>
+ * <p>L'indipendenza e' il punto, non la simmetria. Il difetto che ha portato a questa forma era un
+ * unico interruttore che accoppiava ingestione e manutenzione: spegnere l'ingestione per fare
+ * spazio sul database portava via anche {@code stagingErrorCleanupJob}, cioe' il job che lo spazio
+ * lo libera, e nessun errore lo segnalava. Separarli non toglie il controllo sulla manutenzione —
+ * resta spegnibile — ma pretende che sia una decisione, non un effetto collaterale.</p>
+ *
+ * <p>Di quell'accoppiamento resta una sola traccia, come <strong>avvertimento e non come
+ * vincolo</strong>: ingestione accesa con manutenzione spenta viene segnalata a {@code WARN}
+ * all'avvio. Vedi {@link #warnIfIngestingWithoutMaintenance()}.</p>
  *
  * <p>Gira prima che lo scheduler parta (e' uno {@link SmartInitializingSingleton}), quindi i
  * trigger obsoleti vengono tolti prima di poter scattare. {@link Scheduler#deleteJob} rimuove
@@ -62,7 +66,7 @@ public class SchedulerModeReconciler implements SmartInitializingSingleton {
         "extraInfoImportJob", "eventsWfImportJob", "reconciliationJob");
 
     /**
-     * I job di manutenzione e di arricchimento: <strong>non si potano mai</strong>.
+     * I job di manutenzione e di arricchimento, potati su {@code app.maintenance-enabled}.
      *
      * <p>Nessuno di questi scrive dato business. Quattro cancellano — partizioni di staging
      * scadute, righe vecchie dell'execution log, metadati di Spring Batch, token esauriti — e
@@ -71,8 +75,19 @@ public class SchedulerModeReconciler implements SmartInitializingSingleton {
      * servono sia alla ricerca massiva sia a FDR: legarlo all'ingestione ADX avrebbe lasciato
      * senza descrizioni i codici che <strong>FDR</strong> registra.</p>
      *
-     * <p>La lista esiste per essere leggibile e verificabile, non per essere potata: un test
-     * strutturale pretende che nessun nome compaia anche nel gruppo dell'ingestione.</p>
+     * <p>Serviti da tutti i sottosistemi, quindi <strong>non seguono nessuno di essi</strong>: e'
+     * per questo che hanno un interruttore proprio invece di stare in uno degli altri gruppi.</p>
+     *
+     * <h2>Cosa si perde spegnendoli, oltre alla potatura</h2>
+     *
+     * <p>{@code anagDescriptionImportJob} non e' solo arricchimento: contiene la riconciliazione
+     * che <strong>cancella</strong> dalle anagrafiche i codici PA assenti dalla master ADX
+     * ({@code ingestion.anag-description.pa-emittente-reconcile-delete}). Contro una master vuota
+     * quel ramo cancella tutto, quindi spegnere questo gruppo lo ferma — effetto desiderabile dove
+     * la master non e' popolata, ma e' una conseguenza da conoscere, non lo scopo
+     * dell'interruttore.</p>
+     *
+     * <p>Un test strutturale pretende che nessun nome compaia anche nel gruppo dell'ingestione.</p>
      */
     static final List<String> HOUSEKEEPING_JOB_NAMES = List.of(
         "anagDescriptionImportJob", "tokenRegistryCleanupJob", "stagingErrorCleanupJob",
@@ -121,23 +136,91 @@ public class SchedulerModeReconciler implements SmartInitializingSingleton {
         if (!appModeProperties.isSchedulerEnabled()) {
             // Pausa generale: non gira niente comunque, e il job store resta com'e' per quando si
             // riaccende. Potare qui sarebbe distruttivo senza alcun guadagno.
+            summarise(0, true);
             return;
         }
+        int removed = 0;
         if (!appModeProperties.isIngestionEnabled()) {
-            prune(INGESTION_JOB_NAMES, "ingestion");
+            removed += prune(INGESTION_JOB_NAMES, "ingestion");
         }
+        if (!appModeProperties.isMaintenanceEnabled()) {
+            removed += prune(HOUSEKEEPING_JOB_NAMES, "maintenance");
+        }
+        warnIfIngestingWithoutMaintenance();
         if (!fdrProperties.isEnabled()) {
-            prune(FDR_JOB_NAMES, "fdr");
+            removed += prune(FDR_JOB_NAMES, "fdr");
         }
         if (!massiveSearchProperties.getScheduler().isEnabled()) {
-            // Simmetrico agli altri due, e non e' pedanteria: lo scanner e' un JobDetail durevole,
+            // Simmetrico agli altri, e non e' pedanteria: lo scanner e' un JobDetail durevole,
             // quindi senza potatura spegnere la ricerca massiva lascerebbe il suo trigger a
             // scattare nello store esattamente come accadrebbe a FDR.
-            prune(List.of(MASSIVE_SEARCH_SCANNER_JOB), "massive-search-scanner");
+            removed += prune(List.of(MASSIVE_SEARCH_SCANNER_JOB), "massive-search-scanner");
+        }
+        summarise(removed, false);
+    }
+
+    /**
+     * Il riepilogo di fine riconciliazione, emesso <strong>sempre</strong>.
+     *
+     * <p>Prima questa riga usciva una volta per gruppo potato, quindi: quattro righe quasi identiche
+     * quando si spegneva tutto, e <strong>nessuna</strong> quando era tutto acceso. Proprio il caso
+     * normale non lasciava traccia, e «il reconciler ha girato e non aveva niente da fare» era
+     * indistinguibile da «il reconciler non ha girato» — che e' la prima domanda quando il toggle
+     * sembra non aver avuto effetto, ed e' un dubbio che su questo workflow si e' gia' presentato.</p>
+     *
+     * <p>Una riga sola, con lo stato dei quattro interruttori: non e' invasiva (una per avvio) ed e'
+     * l'unico punto in cui quello stato e' osservabile, visto che gli interruttori si leggono
+     * all'avvio e non cambiano piu'.</p>
+     */
+    private void summarise(int removed, boolean paused) {
+        try (MdcScope phase = MdcScope.phase("SCHEDULER_MODE_RECONCILED");
+             LogDetails details = LogDetails.open()
+                     .with("scheduler_enabled", appModeProperties.isSchedulerEnabled())
+                     .with("ingestion_enabled", appModeProperties.isIngestionEnabled())
+                     .with("maintenance_enabled", appModeProperties.isMaintenanceEnabled())
+                     .with("fdr_enabled", fdrProperties.isEnabled())
+                     .with("massive_search_enabled", massiveSearchProperties.getScheduler().isEnabled())
+                     .with("removed_jobs", removed)) {
+            if (paused) {
+                // Non e' un errore ne' una potatura: lo si dice perche' altrimenti un ambiente in
+                // pausa e uno con il reconciler mai partito si somigliano troppo.
+                log.info("Left the job store untouched: the scheduler is paused");
+            } else {
+                log.info("Reconciled the scheduler with the active switches");
+            }
         }
     }
 
-    private void prune(List<String> jobNames, String label) {
+    /**
+     * Segnala la combinazione che ha gia' riempito un ambiente: si ingerisce e non si pota.
+     *
+     * <p>L'ingestione scrive in {@code STG_INGEST_ERROR} a ritmo di migliaia di righe al minuto, e
+     * con la manutenzione spenta nessuno tronca piu' le partizioni scadute: lo spazio sale finche'
+     * il server non passa in sola lettura. <strong>Non la impediamo</strong>, perche' per una
+     * finestra breve puo' essere voluta — non far girare {@code ANALYZE} durante un backfill, per
+     * esempio — ma l'errore tipico e' arrivarci per dimenticanza, riaccendendo la sola ingestione
+     * dal toggle e lasciando la manutenzione al valore spento dell'ambiente.</p>
+     *
+     * <p>A {@code WARN} e non a {@code ERROR}: nulla si e' rotto, e lo standard di logging riserva
+     * {@code ERROR} alle anomalie bloccanti. Una riga sola, all'avvio.</p>
+     */
+    private void warnIfIngestingWithoutMaintenance() {
+        if (!appModeProperties.isIngestionEnabled() || appModeProperties.isMaintenanceEnabled()) {
+            return;
+        }
+        // Gli attributi si leggono dalle proprieta' e non si cablano a true/false: se un domani la
+        // guardia cambiasse, un valore cablato racconterebbe una cosa diversa da quella accaduta.
+        try (MdcScope phase = MdcScope.phase("SCHEDULER_MODE_RISKY_COMBINATION");
+             LogDetails details = LogDetails.open()
+                     .with("ingestion_enabled", appModeProperties.isIngestionEnabled())
+                     .with("maintenance_enabled", appModeProperties.isMaintenanceEnabled())) {
+            log.warn("Scheduled ADX ingestion with maintenance switched off: staging and execution "
+                    + "log will grow unpruned");
+        }
+    }
+
+    /** @return quanti job sono stati effettivamente rimossi dal job store. */
+    private int prune(List<String> jobNames, String label) {
         int removed = 0;
         for (String name : jobNames) {
             try {
@@ -160,13 +243,6 @@ public class SchedulerModeReconciler implements SmartInitializingSingleton {
                 }
             }
         }
-        try (MdcScope phase = MdcScope.phase("SCHEDULER_MODE_RECONCILED");
-             LogDetails details = LogDetails.open()
-                     .with("group", label)
-                     .with("ingestion_enabled", appModeProperties.isIngestionEnabled())
-                     .with("fdr_enabled", fdrProperties.isEnabled())
-                     .with("removed_jobs", removed)) {
-            log.info("Reconciled the scheduler with the active switches");
-        }
+        return removed;
     }
 }

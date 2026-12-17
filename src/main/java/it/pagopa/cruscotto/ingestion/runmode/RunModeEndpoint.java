@@ -47,8 +47,9 @@ public class RunModeEndpoint {
     }
 
     /**
-     * I tre sottosistemi sono indipendenti, quindi vanno riportati tutti e tre: dire «l'ingestione
-     * e' spenta» senza dire cosa fa FDR non risponde alla domanda per cui questo endpoint esiste.
+     * I quattro gruppi sono indipendenti, quindi vanno riportati tutti: dire «l'ingestione e'
+     * spenta» senza dire cosa fa FDR non risponde alla domanda per cui questo endpoint esiste, e
+     * {@code maintenanceActive} e' quello che dice se qualcuno sta ancora potando il database.
      * La pausa generale vince su tutti, ed e' per questo che compaiono come «active» e non come
      * «enabled» — sono il prodotto dell'interruttore di gruppo con quello generale.
      */
@@ -58,6 +59,7 @@ public class RunModeEndpoint {
         boolean schedulerEnabled = appModeProperties.isSchedulerEnabled();
         out.put("schedulerEnabled", schedulerEnabled);
         out.put("ingestionActive", appModeProperties.ingestionActive());
+        out.put("maintenanceActive", appModeProperties.maintenanceActive());
         out.put("fdrActive", schedulerEnabled && fdrProperties.isEnabled());
         out.put("massiveSearchActive", schedulerEnabled && massiveSearchProperties.getScheduler().isEnabled());
         out.put("scheduler", schedulerInfo());

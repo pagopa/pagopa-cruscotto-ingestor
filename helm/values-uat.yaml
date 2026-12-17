@@ -83,7 +83,26 @@ microservice-chart:
     # rimasta in un ambiente viene ignorata senza errore.
     SCHEDULER_ENABLED: "true"
     INGESTION_QUARTZ_ENABLED: "true"
-    INGESTION_ENABLED: "true"
+    # SPENTA DI DEFAULT IN DEV E UAT, accesa solo in produzione. L'ingestione ADX e' l'unico
+    # sottosistema che fa crescere il database senza un limite proprio, e su dev lo ha gia' portato
+    # due volte in sola lettura. Qui non serve a nessuno: il lavoro e' su FDR e ricerca massiva,
+    # che restano accese.
+    #
+    # Il default conta piu' del toggle: cio' che il toggle non passa con --set torna A QUESTO
+    # VALORE al primo deploy successivo. Con "true" bastava un rilascio per riaccendere
+    # l'ingestione senza che nessuno lo avesse chiesto.
+    #
+    # Per accenderla quando serve: Toggle / Set Run Mode con ingestion_enabled=true. Resta accesa
+    # fino al deploy successivo, e questo e' voluto — e' una condizione temporanea.
+    INGESTION_ENABLED: "false"
+    # SPENTA DI DEFAULT IN DEV E UAT, accesa solo in produzione. Con l'ingestione ferma questi job
+    # non hanno quasi nulla da potare, e uno di loro — anagDescriptionImportJob — contiene la
+    # riconciliazione che CANCELLA i codici PA assenti dalla master ADX: dove quella master e'
+    # vuota, ogni notte svuotava il registro che FDR popola.
+    #
+    # Da riaccendere INSIEME all'ingestione: ingestione accesa con manutenzione spenta e' la
+    # combinazione che ha riempito dev due volte. Il reconciler la segnala a WARN all'avvio.
+    MAINTENANCE_ENABLED: "false"
     # FDR. Presenti in modo che le chiavi esistano nella ConfigMap a ogni deploy: il toggle
     # (05_toggle_ingestion) sovrascrive FDR_ENABLED con --set, ma cio' che il toggle non passa
     # torna A QUESTI VALORI. Senza dichiararle qui, un toggle che accende FDR verrebbe annullato
