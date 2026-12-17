@@ -98,6 +98,10 @@ microservice-chart:
     SCHEDULER_ENABLED: "true"
     INGESTION_QUARTZ_ENABLED: "true"
     INGESTION_ENABLED: "true"
+    # Accesa, e deve restarlo finche' l'ingestione gira: sono i job che potano staging, execution
+    # log, metadati Spring Batch e token esauriti, e che eseguono ANALYZE. Spenta qui, lo staging
+    # cresce di migliaia di righe al minuto senza che nulla lo tolga.
+    MAINTENANCE_ENABLED: "true"
     # FDR. Presenti in modo che le chiavi esistano nella ConfigMap a ogni deploy: il toggle
     # (05_toggle_ingestion) sovrascrive FDR_ENABLED con --set, ma cio' che il toggle non passa
     # torna A QUESTI VALORI. Senza dichiararle qui, un toggle che accende FDR verrebbe annullato
