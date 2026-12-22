@@ -133,6 +133,13 @@ microservice-chart:
     FDR_PARTITION_ENABLED: "true"
     FDR_PARTITION_DRY_RUN: "true"
     FDR_PARTITION_DROP_ENABLED: "false"
+    # CONTAINER FDR DIVERSO DAGLI ALTRI AMBIENTI, ed e' l'unico punto in cui divergono.
+    # In produzione i file vengono pubblicati nel container 'fdr-export', mentre dev e uat usano il
+    # default 'fdr' di application.yml. Il nome lo decide chi pubblica, non l'Ingestor: qui ci si
+    # adegua. La struttura interna resta la stessa ovunque - cartelle yyyyMMdd/ alla radice del
+    # container - e cambia solo il nome. Se un giorno il container venisse rinominato in 'fdr',
+    # questa riga va tolta, non lasciata a ripetere il default.
+    FDR_BLOB_CONTAINER: "fdr-export"
     SPRING_DATASOURCE_URL: "jdbc:postgresql://pagopa-p-itn-crusc8-flexible-postgresql.postgres.database.azure.com:5432/cruscotto?sslmode=require&prepareThreshold=0&reWriteBatchedInserts=true"
     SPRING_DATASOURCE_USERNAME: "cruscotto"
     SPRING_LIQUIBASE_ENABLED: "false"
