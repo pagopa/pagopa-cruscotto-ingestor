@@ -539,7 +539,10 @@ fdr:
   # Riusa l'account Azure Blob condiviso (azure.blob.connection-string) con un container
   # dedicato, cosi' il segreto non viene duplicato: e' lo stesso storage account della ricerca
   # massiva. Il container ha un default perche' il nome e' ormai un fatto confermato, come per
-  # massive-search.storage.container; resta comunque sovrascrivibile per ambiente.
+  # massive-search.storage.container; resta comunque sovrascrivibile per ambiente, ed e' quello che
+  # succede in produzione: li' i file vengono pubblicati in 'fdr-export' e helm/values-prod.yaml
+  # imposta FDR_BLOB_CONTAINER. Dev e uat restano sul default. Il nome viene validato all'avvio
+  # secondo le regole di Azure, quindi un refuso ferma il pod invece di far fallire ogni DAILY.
   # Nessun base-path: le cartelle giornaliere (yyyyMMdd/) stanno alla radice del container,
   # quindi non c'e' alcun prefisso statico da configurare.
   storage:

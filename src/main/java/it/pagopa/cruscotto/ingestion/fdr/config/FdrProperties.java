@@ -10,6 +10,7 @@ import org.springframework.boot.context.properties.NestedConfigurationProperty;
 import org.springframework.context.annotation.Configuration;
 
 import java.time.Duration;
+import java.util.regex.Pattern;
 
 /**
  * Configuration properties for the FDR (Flussi di Rendicontazione) bounded context.
@@ -33,6 +34,13 @@ import java.time.Duration;
 @Getter
 @Setter
 public class FdrProperties {
+
+    /**
+     * Azure container naming rule. The lookahead after each hyphen forbids both a trailing hyphen
+     * and two in a row; the repetition bound keeps the whole name within 3 to 63 characters.
+     */
+    private static final Pattern AZURE_CONTAINER_NAME =
+            Pattern.compile("^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){2,62}$");
 
     /** Master switch for the FDR feature. Off unless an environment opts in. */
     private boolean enabled = false;
@@ -327,6 +335,7 @@ public class FdrProperties {
         }
         requireText(storage.getContainer(), "fdr.storage.container");
         requireNoWhitespace(storage.getContainer(), "fdr.storage.container");
+        requireAzureContainerName(storage.getContainer(), "fdr.storage.container");
         requirePositive(processing.getBatchSize(), "fdr.processing.batch-size");
         requirePositive(retry.getMaxAttempts(), "fdr.retry.max-attempts");
         requirePositiveDuration(retry.getInterval(), "fdr.retry.interval");
@@ -476,6 +485,30 @@ public class FdrProperties {
         if (value.chars().anyMatch(Character::isWhitespace)) {
             throw new IllegalStateException(
                     property + " must not contain whitespace, was \"" + value + "\"");
+        }
+    }
+
+    /**
+     * Rejects a container name that Azure would refuse: 3 to 63 characters, lowercase letters,
+     * digits and single hyphens, starting and ending with a letter or a digit.
+     *
+     * <p>Since the container is set per environment - production reads {@code fdr-export}, dev and
+     * uat the default {@code fdr} - the name now comes from a hand-edited Helm value, and the
+     * plausible typos are exactly the ones this catches: {@code fdr_export}, {@code FDR-EXPORT},
+     * {@code fdr--export}. None of them is blank or carries whitespace, so the two checks above let
+     * them through; Azure would then answer every listing with an error, and the cost would show up
+     * as a DAILY failing every night and five retries per day instead of a pod that refuses to start
+     * with the wrong value in the message.</p>
+     *
+     * <p>Runs after {@link #requireNoWhitespace} on purpose: a stray space is the most deceptive
+     * mistake of the family and keeps its own, more specific message.</p>
+     */
+    private static void requireAzureContainerName(String value, String property) {
+        if (!AZURE_CONTAINER_NAME.matcher(value).matches()) {
+            throw new IllegalStateException(property
+                    + " must be a valid Azure container name (3-63 chars, lowercase letters, digits"
+                    + " and single hyphens, starting and ending with a letter or digit), was \""
+                    + value + "\"");
         }
     }
 
