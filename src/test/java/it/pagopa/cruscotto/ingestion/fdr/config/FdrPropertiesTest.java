@@ -1,6 +1,8 @@
 package it.pagopa.cruscotto.ingestion.fdr.config;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
@@ -402,6 +404,54 @@ class FdrPropertiesTest {
                             .hasStackTraceContaining("must not contain whitespace")
                             .hasStackTraceContaining("\"fdr \"");
                 });
+    }
+
+    /**
+     * Da quando il container cambia per ambiente — {@code fdr-export} in produzione, {@code fdr}
+     * altrove — il nome arriva da un valore Helm scritto a mano, e i refusi plausibili sono
+     * questi: trattino basso al posto del trattino, maiuscole, trattino doppio o in coda, nome
+     * troppo corto. Nessuno e' vuoto o contiene spazi, quindi i due controlli precedenti li
+     * lascerebbero passare e Azure risponderebbe con un errore a ogni lettura: un DAILY che fallisce
+     * ogni notte invece di un pod che non parte con il valore sbagliato nel messaggio.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"fdr_export", "FDR-EXPORT", "Fdr", "fdr--export", "fdr-", "-fdr", "fd",
+            "fdr.export"})
+    void unNomeCheAzureRifiuterebbeFermaLAvvio(String container) {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.storage.container=" + container)
+                .run(context -> {
+                    assertThat(context).hasFailed();
+                    assertThat(context).getFailure()
+                            .hasStackTraceContaining("must be a valid Azure container name")
+                            .hasStackTraceContaining("\"" + container + "\"");
+                });
+    }
+
+    /**
+     * Il verso opposto, che conta quanto il primo: la regola non deve respingere i nomi in uso.
+     * {@code fdr-export} e' quello di produzione, {@code fdr} il default; gli altri coprono gli
+     * estremi della regola — lunghezza minima e massima, cifre in testa e in coda.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"fdr", "fdr-export", "fdr-uat", "a1b", "0fdr9",
+            "a23456789012345678901234567890123456789012345678901234567890123"})
+    void iNomiValidiPassanoLaValidazione(String container) {
+        runner.withPropertyValues("fdr.enabled=true", "fdr.storage.container=" + container)
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context.getBean(FdrProperties.class).getStorage().getContainer())
+                            .isEqualTo(container);
+                });
+    }
+
+    /**
+     * Sessantaquattro caratteri sono uno di troppo: il limite di Azure e' sessantatre.
+     */
+    @Test
+    void unNomeOltreSessantatreCaratteriFermaLAvvio() {
+        String troppoLungo = "a".repeat(64);
+        runner.withPropertyValues("fdr.enabled=true", "fdr.storage.container=" + troppoLungo)
+                .run(context -> assertThat(context).hasFailed());
     }
 
     @Test
